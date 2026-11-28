@@ -130,6 +130,15 @@ export const VIDEO_BACKUP_BUTTON_ENABLED = "videoBackupButtonEnabled";
 
 export const UPDATE_HISTORY = [
   {
+    date: "2026-11-28",
+    version: "2.3.4",
+    changes: [
+      "修复较大视频（约 2GB 左右）备份到百度网盘时报 “The requested file could not be read…” 失败的问题：下载内容改为暂存到磁盘临时文件，不再受浏览器内存限制",
+      "视频备份失败时显示失败的环节和中文原因，例如磁盘空间不足时会提示清理后重试",
+      "“备份该视频”按钮直接放进视频页工具栏（稿件举报左边），滚动页面时不再偏离位置",
+    ],
+  },
+  {
     date: "2026-11-11",
     version: "2.3.3",
     changes: [
