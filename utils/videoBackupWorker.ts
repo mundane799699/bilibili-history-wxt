@@ -5,6 +5,7 @@
  *   其他打开着的插件页面会接手。
  * - 取得锁时把遗留的 running 任务重置为 pending（上一个执行者已经不在了）。
  * - 流程：解析视频 → 下载视频流/音频流 → 本地合流为 MP4 → 计算分片 MD5 → 上传百度网盘。
+ * - 下载内容暂存在 OPFS 临时文件里（见 videoBackupTemp.ts），任务结束后删除。
  */
 import {
   DEFAULT_VIDEO_BACKUP_DIR,
@@ -17,8 +18,14 @@ import {
   getVideoBackupTasks,
   mutateVideoBackupTasks,
   updateVideoBackupTask,
+  type VideoBackupStage,
   type VideoBackupTask,
 } from "./videoBackupQueue";
+import {
+  clearVideoBackupTemp,
+  createVideoBackupWorkspace,
+  describeVideoBackupError,
+} from "./videoBackupTemp";
 import {
   downloadBiliStream,
   fetchBiliVideoInfo,
@@ -45,6 +52,16 @@ class TaskCanceledError extends Error {
     super("已取消");
   }
 }
+
+const STAGE_ERROR_LABELS: Record<VideoBackupStage, string> = {
+  queued: "准备",
+  resolve: "解析",
+  download: "下载",
+  mux: "合成",
+  hash: "校验",
+  upload: "上传",
+  commit: "提交",
+};
 
 const formatBytes = (bytes: number) => {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -86,8 +103,47 @@ const createProgressReporter = (taskId: string, signal: AbortSignal) => {
   return { report, flush };
 };
 
+/**
+ * 同时下载视频流和音频流；任一路失败时中止另一路，并等两路都结束后再抛错，
+ * 保证临时文件的写入器都已关闭、可以被删除。
+ */
+async function downloadStreams(
+  jobs: ((signal: AbortSignal) => Promise<Blob | null>)[],
+  signal: AbortSignal,
+): Promise<(Blob | null)[]> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  let firstError: unknown = null;
+  try {
+    const settled = await Promise.allSettled(
+      jobs.map((job) =>
+        job(controller.signal).catch((error) => {
+          if (firstError === null) {
+            firstError = error;
+            controller.abort(error);
+          }
+          throw error;
+        }),
+      ),
+    );
+    signal.throwIfAborted();
+    if (firstError !== null) throw firstError;
+    return settled.map((r) => (r.status === "fulfilled" ? r.value : null));
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function runTask(task: VideoBackupTask, signal: AbortSignal) {
-  const { report, flush } = createProgressReporter(task.id, signal);
+  const progress = createProgressReporter(task.id, signal);
+  const { flush } = progress;
+  let currentStage: VideoBackupStage = "resolve";
+  const report: typeof progress.report = (patch, force) => {
+    if (patch.stage) currentStage = patch.stage;
+    progress.report(patch, force);
+  };
+  const workspace = await createVideoBackupWorkspace(task.id);
   try {
     report({ stage: "resolve", progress: 0, message: "检查百度网盘登录状态" }, true);
     const user = await getBaiduUserInfo(signal);
@@ -149,28 +205,36 @@ async function runTask(task: VideoBackupTask, signal: AbortSignal) {
       });
     };
     report({ stage: "download", progress: 0, message: "开始下载" }, true);
-    const [videoBlob, audioBlob] = await Promise.all([
-      downloadBiliStream(
-        streams.videoUrls,
-        (loaded, total) => {
-          videoLoaded = loaded;
-          videoTotal = total;
-          reportDownload();
-        },
-        signal,
-      ),
-      streams.audioUrls.length
-        ? downloadBiliStream(
-            streams.audioUrls,
+    const [videoBlob, audioBlob] = await downloadStreams(
+      [
+        (downloadSignal) =>
+          downloadBiliStream(
+            streams.videoUrls,
+            workspace.createSink("video.m4s"),
             (loaded, total) => {
-              audioLoaded = loaded;
-              audioTotal = total;
+              videoLoaded = loaded;
+              videoTotal = total;
               reportDownload();
             },
-            signal,
-          )
-        : Promise.resolve(null),
-    ]);
+            downloadSignal,
+          ),
+        async (downloadSignal) =>
+          streams.audioUrls.length
+            ? downloadBiliStream(
+                streams.audioUrls,
+                workspace.createSink("audio.m4s"),
+                (loaded, total) => {
+                  audioLoaded = loaded;
+                  audioTotal = total;
+                  reportDownload();
+                },
+                downloadSignal,
+              )
+            : null,
+      ],
+      signal,
+    );
+    if (!videoBlob) throw new Error("视频流下载失败");
 
     // ---- 合流 ----
     report({ stage: "mux", progress: 0, message: "合成 MP4" }, true);
@@ -182,6 +246,7 @@ async function runTask(task: VideoBackupTask, signal: AbortSignal) {
     report({ fileSize: mp4.size, progress: 1 }, true);
 
     // ---- 上传 ----
+    report({ stage: "hash", progress: 0, message: "准备上传" }, true);
     let lastBytes = 0;
     let lastTime = Date.now();
     let speed = 0;
@@ -223,8 +288,14 @@ async function runTask(task: VideoBackupTask, signal: AbortSignal) {
       message: result.rapid ? "秒传成功" : "备份完成",
       finishedAt: Date.now(),
     });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new Error(`${STAGE_ERROR_LABELS[currentStage]}失败：${describeVideoBackupError(error)}`, {
+      cause: error,
+    });
   } finally {
     await flush();
+    await workspace.dispose();
   }
 }
 
@@ -263,7 +334,9 @@ const waitForPending = () =>
   });
 
 async function workerLoop() {
-  // 上一个执行者已经不在（否则拿不到锁），把遗留的 running 任务放回队列
+  // 上一个执行者已经不在（否则拿不到锁），它留下的临时文件可以全部清掉
+  await clearVideoBackupTemp();
+  // 把遗留的 running 任务放回队列
   await mutateVideoBackupTasks((tasks) => {
     for (const task of tasks) {
       if (task.status === "running") {

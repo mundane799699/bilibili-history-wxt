@@ -7,6 +7,7 @@
  * 优先使用官方 CDN，并依次尝试 backup_url。
  */
 import { getStreamCandidates } from "./biliAudio";
+import type { StreamSinkFactory } from "./videoBackupTemp";
 
 export type VideoCodecPreference = "avc" | "hevc" | "av1";
 
@@ -142,11 +143,9 @@ export async function selectBiliStreams(
   };
 }
 
-/** 把下载过程中的分块按 16MB 归并成 Blob，避免大量小 Uint8Array 常驻 JS 堆 */
-const MERGE_THRESHOLD = 16 * 1024 * 1024;
-
 async function downloadOnce(
   url: string,
+  createSink: StreamSinkFactory,
   onProgress: (loaded: number, total: number) => void,
   signal?: AbortSignal,
 ): Promise<Blob> {
@@ -156,33 +155,34 @@ async function downloadOnce(
   }
   const total = Number(response.headers.get("content-length") ?? 0);
   const reader = response.body.getReader();
-  const parts: Blob[] = [];
-  let buffer: Uint8Array[] = [];
-  let bufferSize = 0;
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer.push(value);
-    bufferSize += value.length;
-    loaded += value.length;
-    if (bufferSize >= MERGE_THRESHOLD) {
-      parts.push(new Blob(buffer as BlobPart[]));
-      buffer = [];
-      bufferSize = 0;
+  const sink = await createSink();
+  try {
+    let loaded = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      await sink.write(value);
+      loaded += value.length;
+      onProgress(loaded, total);
     }
-    onProgress(loaded, total);
+    if (total && loaded !== total) {
+      throw new Error(`下载不完整（${loaded}/${total}）`);
+    }
+    return await sink.finish();
+  } catch (error) {
+    await sink.abort();
+    void reader.cancel().catch(() => {});
+    throw error;
   }
-  if (buffer.length) parts.push(new Blob(buffer as BlobPart[]));
-  if (total && loaded !== total) {
-    throw new Error(`下载不完整（${loaded}/${total}）`);
-  }
-  return new Blob(parts);
 }
 
-/** 依次尝试候选地址下载一条流 */
+/**
+ * 依次尝试候选地址下载一条流。
+ * @param createSink 下载内容的写入目标（OPFS 临时文件或内存），每次尝试都会重新创建
+ */
 export async function downloadBiliStream(
   urls: string[],
+  createSink: StreamSinkFactory,
   onProgress: (loaded: number, total: number) => void,
   signal?: AbortSignal,
 ): Promise<Blob> {
@@ -191,9 +191,11 @@ export async function downloadBiliStream(
   for (const url of urls) {
     signal?.throwIfAborted();
     try {
-      return await downloadOnce(url, onProgress, signal);
+      return await downloadOnce(url, createSink, onProgress, signal);
     } catch (error) {
       if (signal?.aborted) throw error;
+      // 网络错误是 TypeError / Error；DOMException 来自本地存储（如磁盘空间不足），换地址也没用
+      if (error instanceof DOMException) throw error;
       let host = url;
       try {
         host = new URL(url).hostname;
