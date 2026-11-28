@@ -5,11 +5,17 @@
  * 往 Vue 管理的节点里插入外来元素会导致激活失败，整页的懒加载图片、推荐列表、
  * 弹幕列表等都会停在灰色占位状态。因此按钮挂在 <body> 末尾（Vue 根节点 #app 之外），
  * 用绝对定位"贴"到播放器下方工具栏右侧；找不到工具栏时退化为右下角悬浮按钮。
+ *
+ * 定位：视频页的滚动容器不一定是 window（可能是 body 等），直接相对视口/文档定位会在
+ * 滚动时漂移。所以按钮放进一个 0 尺寸、position: relative 的宿主节点里，坐标取
+ * 「工具栏 rect - 宿主 rect」：两者处在同一滚动容器内，差值不随滚动变化。另外监听
+ * 捕获阶段的 scroll 事件，在下一帧重新对齐，兜底内部容器滚动的情况。
  */
 import { biliVideoTargetKey, parseBiliVideoUrl } from "./biliVideoUrl";
 import { VIDEO_BACKUP_BUTTON_ENABLED } from "./constants";
 
 const BUTTON_ID = "bhx-video-backup-btn";
+const HOST_ID = "bhx-video-backup-host";
 const TOAST_ID = "bhx-video-backup-toast";
 const TOOLBAR_SELECTORS = [".video-toolbar-right", ".video-toolbar-container .toolbar-right"];
 const FALLBACK_DELAY = 6000;
@@ -167,6 +173,22 @@ const createButton = () => {
   return button;
 };
 
+/** 0 尺寸的定位宿主，作为按钮绝对定位的包含块 */
+const createHost = () => {
+  const host = document.createElement("div");
+  host.id = HOST_ID;
+  Object.assign(host.style, {
+    position: "relative",
+    width: "0",
+    height: "0",
+    margin: "0",
+    padding: "0",
+    border: "0",
+    overflow: "visible",
+  } satisfies Partial<CSSStyleDeclaration>);
+  return host;
+};
+
 const findToolbar = () => {
   for (const selector of TOOLBAR_SELECTORS) {
     const el = document.querySelector<HTMLElement>(selector);
@@ -182,12 +204,18 @@ export function setupVideoBackupButton() {
   let startedAt = Date.now();
   let lastKey = "";
   let button: HTMLElement | null = null;
+  let host: HTMLElement | null = null;
+
+  const removeButton = () => {
+    host?.remove();
+    host = null;
+    button = null;
+  };
 
   const update = () => {
     const target = enabled ? parseVideoLocation() : null;
     if (!target) {
-      button?.remove();
-      button = null;
+      removeButton();
       return;
     }
     // 切换到另一个视频（含播放列表页切换、分 P）时重新计时
@@ -200,13 +228,14 @@ export function setupVideoBackupButton() {
     const toolbar = findToolbar();
     if (!toolbar && Date.now() - startedAt < FALLBACK_DELAY) {
       // 工具栏还没渲染出来，先不显示，避免悬浮按钮闪一下
-      button?.remove();
-      button = null;
+      removeButton();
       return;
     }
 
+    if (!host) host = createHost();
+    if (!host.isConnected) document.body.appendChild(host);
     if (!button) button = createButton();
-    if (!button.isConnected) document.body.appendChild(button);
+    if (button.parentElement !== host) host.appendChild(button);
 
     if (!toolbar) {
       if (button.dataset.floating !== "1") applyStyle(button, true);
@@ -218,21 +247,36 @@ export function setupVideoBackupButton() {
     const anchor = (toolbar.firstElementChild as HTMLElement | null) ?? toolbar;
     const anchorRect = anchor.getBoundingClientRect();
     const toolbarRect = toolbar.getBoundingClientRect();
+    const hostRect = host.getBoundingClientRect();
     const width = button.offsetWidth;
     const height = button.offsetHeight;
     const left =
-      (anchor === toolbar ? toolbarRect.left : anchorRect.left) - width - BUTTON_GAP + scrollX;
-    const top = toolbarRect.top + (toolbarRect.height - height) / 2 + scrollY;
+      (anchor === toolbar ? toolbarRect.left : anchorRect.left) -
+      width -
+      BUTTON_GAP -
+      hostRect.left;
+    const top = toolbarRect.top + (toolbarRect.height - height) / 2 - hostRect.top;
     const nextLeft = `${Math.round(left)}px`;
     const nextTop = `${Math.round(top)}px`;
     if (button.style.left !== nextLeft) button.style.left = nextLeft;
     if (button.style.top !== nextTop) button.style.top = nextTop;
   };
 
+  let frame = 0;
+  const scheduleUpdate = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      update();
+    });
+  };
+
   const start = () => {
     // 只读布局、只改自己挂在 body 下的节点，不观察也不修改 B 站的 DOM
     window.setInterval(update, POSITION_INTERVAL);
-    window.addEventListener("resize", update);
+    window.addEventListener("resize", scheduleUpdate);
+    // 捕获阶段能收到任意滚动容器的 scroll 事件
+    document.addEventListener("scroll", scheduleUpdate, { capture: true, passive: true });
     update();
   };
 
