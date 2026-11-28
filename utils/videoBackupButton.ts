@@ -1,21 +1,21 @@
 /**
  * 在 B 站视频页（/video/BV…、/video/av…、/list/…?bvid=…）注入「备份该视频」按钮。
  *
- * 重要：按钮绝不能插进 B 站的 DOM 树。视频页是 SSR + Vue 激活（hydration），
- * 往 Vue 管理的节点里插入外来元素会导致激活失败，整页的懒加载图片、推荐列表、
- * 弹幕列表等都会停在灰色占位状态。因此按钮挂在 <body> 末尾（Vue 根节点 #app 之外），
- * 用绝对定位"贴"到播放器下方工具栏右侧；找不到工具栏时退化为右下角悬浮按钮。
+ * 做法参考 veryX：直接插进播放器下方工具栏右侧（「稿件举报」左边），随页面自然排版，
+ * 不用绝对定位去"贴"，也就不存在滚动时跑偏的问题。
  *
- * 定位：视频页的滚动容器不一定是 window（可能是 body 等），直接相对视口/文档定位会在
- * 滚动时漂移。所以按钮放进一个 0 尺寸、position: relative 的宿主节点里，坐标取
- * 「工具栏 rect - 宿主 rect」：两者处在同一滚动容器内，差值不随滚动变化。另外监听
- * 捕获阶段的 scroll 事件，在下一帧重新对齐，兜底内部容器滚动的情况。
+ * 注意 Vue 激活（hydration）：视频页是 SSR + Vue 激活，激活前往 Vue 管理的节点里插入
+ * 外来元素会导致激活失败，整页懒加载图片、推荐列表等停在灰色占位。因此：
+ *   1. 等 window load 之后才开始；
+ *   2. 等工具栏出现客户端才渲染的按钮（说明已激活）再插入，超时后才放宽；
+ *   3. 插在工具栏最前面，排在 Vue 的注释占位之前，Vue 更新时不会拿它当锚点；
+ *   4. 被 Vue 重新渲染冲掉时，由 MutationObserver 触发补插（插入操作是幂等的）。
+ * 找不到工具栏时退化为右下角悬浮按钮。
  */
 import { biliVideoTargetKey, parseBiliVideoUrl } from "./biliVideoUrl";
 import { VIDEO_BACKUP_BUTTON_ENABLED } from "./constants";
 
 const BUTTON_ID = "bhx-video-backup-btn";
-const HOST_ID = "bhx-video-backup-host";
 const TOAST_ID = "bhx-video-backup-toast";
 const TOOLBAR_SELECTORS = [".video-toolbar-right", ".video-toolbar-container .toolbar-right"];
 const FALLBACK_DELAY = 6000;
@@ -116,8 +116,9 @@ const handleClick = async (button: HTMLElement) => {
   }
 };
 
-const BUTTON_GAP = 16;
-const POSITION_INTERVAL = 500;
+const CHECK_INTERVAL = 1000;
+const MUTATION_THROTTLE = 150;
+const DEFAULT_ITEM_GAP = 16;
 
 const applyStyle = (button: HTMLElement, floating: boolean) => {
   button.dataset.floating = floating ? "1" : "0";
@@ -150,8 +151,8 @@ const applyStyle = (button: HTMLElement, floating: boolean) => {
         }
       : {
           ...base,
-          position: "absolute",
-          zIndex: "2",
+          flex: "0 0 auto",
+          alignSelf: "center",
           color: BRAND_COLOR,
         },
   );
@@ -169,24 +170,13 @@ const createButton = () => {
   button.addEventListener("mouseleave", () => {
     if (button.dataset.floating !== "1") button.style.color = BRAND_COLOR;
   });
-  button.addEventListener("click", () => void handleClick(button));
+  button.addEventListener("click", (event) => {
+    // 不让点击冒泡到 B 站工具栏自己的处理逻辑
+    event.preventDefault();
+    event.stopPropagation();
+    void handleClick(button);
+  });
   return button;
-};
-
-/** 0 尺寸的定位宿主，作为按钮绝对定位的包含块 */
-const createHost = () => {
-  const host = document.createElement("div");
-  host.id = HOST_ID;
-  Object.assign(host.style, {
-    position: "relative",
-    width: "0",
-    height: "0",
-    margin: "0",
-    padding: "0",
-    border: "0",
-    overflow: "visible",
-  } satisfies Partial<CSSStyleDeclaration>);
-  return host;
 };
 
 const findToolbar = () => {
@@ -197,6 +187,35 @@ const findToolbar = () => {
   return null;
 };
 
+/** 工具栏右侧 B 站自己的按钮（不含本插件按钮） */
+const toolbarItems = (toolbar: HTMLElement) =>
+  [...toolbar.children].filter((el): el is HTMLElement => el.id !== BUTTON_ID);
+
+/**
+ * 工具栏是否已在客户端渲染完成。服务端渲染的 HTML 里右侧只有「更多」一个按钮，
+ * 「稿件举报」「记笔记」等是 Vue 挂载后才渲染的，出现它们说明激活已经结束。
+ */
+const isToolbarHydrated = (toolbar: HTMLElement) => toolbarItems(toolbar).length > 1;
+
+/** 与 B 站按钮之间的间距：沿用工具栏自身的 gap / 按钮外边距 */
+const syncSpacing = (button: HTMLElement, toolbar: HTMLElement) => {
+  const first = toolbarItems(toolbar)[0];
+  let gap = DEFAULT_ITEM_GAP;
+  const toolbarGap = parseFloat(getComputedStyle(toolbar).columnGap);
+  if (toolbarGap > 0) {
+    gap = 0;
+  } else if (first) {
+    const style = getComputedStyle(first);
+    const marginLeft = parseFloat(style.marginLeft) || 0;
+    const marginRight = parseFloat(style.marginRight) || 0;
+    // 按钮靠 margin-left 隔开时，下一个按钮已经自带间距
+    if (marginLeft > 0) gap = 0;
+    else if (marginRight > 0) gap = marginRight;
+  }
+  const next = `${gap}px`;
+  if (button.style.marginRight !== next) button.style.marginRight = next;
+};
+
 export function setupVideoBackupButton() {
   if (location.hostname !== "www.bilibili.com") return;
 
@@ -204,11 +223,9 @@ export function setupVideoBackupButton() {
   let startedAt = Date.now();
   let lastKey = "";
   let button: HTMLElement | null = null;
-  let host: HTMLElement | null = null;
 
   const removeButton = () => {
-    host?.remove();
-    host = null;
+    button?.remove();
     button = null;
   };
 
@@ -225,58 +242,48 @@ export function setupVideoBackupButton() {
       startedAt = Date.now();
     }
 
+    const timedOut = Date.now() - startedAt >= FALLBACK_DELAY;
     const toolbar = findToolbar();
-    if (!toolbar && Date.now() - startedAt < FALLBACK_DELAY) {
-      // 工具栏还没渲染出来，先不显示，避免悬浮按钮闪一下
+    if (toolbar && (isToolbarHydrated(toolbar) || timedOut)) {
+      if (!button) button = createButton();
+      if (button.dataset.floating !== "0") applyStyle(button, false);
+      // 放在工具栏右侧最前面（排在 Vue 的注释占位之前），即「稿件举报」左边。
+      // Vue 更新时只以自己的节点为锚点，不会碰到排在最前面的外来节点
+      if (button.parentElement !== toolbar || toolbar.firstChild !== button) {
+        toolbar.insertBefore(button, toolbar.firstChild);
+      }
+      syncSpacing(button, toolbar);
+      return;
+    }
+
+    if (!timedOut) {
+      // 工具栏还没渲染完，先不显示，避免悬浮按钮闪一下
       removeButton();
       return;
     }
 
-    if (!host) host = createHost();
-    if (!host.isConnected) document.body.appendChild(host);
+    // 找不到工具栏：退化为右下角悬浮按钮，挂在 body 末尾（Vue 根节点 #app 之外）
     if (!button) button = createButton();
-    if (button.parentElement !== host) host.appendChild(button);
-
-    if (!toolbar) {
-      if (button.dataset.floating !== "1") applyStyle(button, true);
-      return;
-    }
-    if (button.dataset.floating !== "0") applyStyle(button, false);
-
-    // 放在工具栏右侧区域第一个元素的左边，与其垂直居中
-    const anchor = (toolbar.firstElementChild as HTMLElement | null) ?? toolbar;
-    const anchorRect = anchor.getBoundingClientRect();
-    const toolbarRect = toolbar.getBoundingClientRect();
-    const hostRect = host.getBoundingClientRect();
-    const width = button.offsetWidth;
-    const height = button.offsetHeight;
-    const left =
-      (anchor === toolbar ? toolbarRect.left : anchorRect.left) -
-      width -
-      BUTTON_GAP -
-      hostRect.left;
-    const top = toolbarRect.top + (toolbarRect.height - height) / 2 - hostRect.top;
-    const nextLeft = `${Math.round(left)}px`;
-    const nextTop = `${Math.round(top)}px`;
-    if (button.style.left !== nextLeft) button.style.left = nextLeft;
-    if (button.style.top !== nextTop) button.style.top = nextTop;
+    if (button.dataset.floating !== "1") applyStyle(button, true);
+    if (button.parentElement !== document.body) document.body.appendChild(button);
   };
 
-  let frame = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   const scheduleUpdate = () => {
-    if (frame) return;
-    frame = requestAnimationFrame(() => {
-      frame = 0;
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
       update();
-    });
+    }, MUTATION_THROTTLE);
   };
 
   const start = () => {
-    // 只读布局、只改自己挂在 body 下的节点，不观察也不修改 B 站的 DOM
-    window.setInterval(update, POSITION_INTERVAL);
-    window.addEventListener("resize", scheduleUpdate);
-    // 捕获阶段能收到任意滚动容器的 scroll 事件
-    document.addEventListener("scroll", scheduleUpdate, { capture: true, passive: true });
+    // Vue 重新渲染工具栏可能把按钮冲掉，监听 DOM 变化及时补回；定时器兜底单页切换视频
+    new MutationObserver(scheduleUpdate).observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+    window.setInterval(update, CHECK_INTERVAL);
     update();
   };
 
