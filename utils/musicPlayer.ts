@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { Howl } from "howler";
-import { getAudioUrl } from "@/utils/biliAudio";
+import { getAudioCandidates, type AudioCandidate } from "@/utils/biliAudio";
+import { ensureBiliStreamRule } from "@/utils/biliRequestRules";
 import { getStorageValue, setStorageValue } from "@/utils/storage";
 
 /**
@@ -46,22 +47,25 @@ interface MusicPlayerState {
 }
 
 const PLAY_MODE_KEY = "music_play_mode";
+const AUDIO_LOAD_TIMEOUT_MS = 10_000;
 
 let howl: Howl | null = null;
+let loadTimer: ReturnType<typeof setTimeout> | undefined;
 /** 每次切歌自增，用于丢弃过期的异步请求结果（快速连点切歌时） */
 let playToken = 0;
 
 const releaseHowl = () => {
-  if (!howl) return;
-  howl.stop();
-  howl.unload();
+  clearTimeout(loadTimer);
+  const previous = howl;
   howl = null;
+  previous?.unload();
 };
 
-const fetchAudioUrl = async (bvid: string): Promise<string> => {
+const fetchAudioCandidates = async (bvid: string) => {
   const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`, {
     credentials: "include",
   });
+  if (!viewRes.ok) throw new Error(`获取视频信息失败（HTTP ${viewRes.status}）`);
   const view = await viewRes.json();
   if (view.code !== 0) throw new Error(view.message || "获取视频信息失败");
 
@@ -69,12 +73,15 @@ const fetchAudioUrl = async (bvid: string): Promise<string> => {
     `https://api.bilibili.com/x/player/playurl?fnval=16&bvid=${bvid}&cid=${view.data.cid}`,
     { credentials: "include" },
   );
+  if (!playRes.ok) throw new Error(`获取播放地址失败（HTTP ${playRes.status}）`);
   const playurl = await playRes.json();
   if (playurl.code !== 0) throw new Error(playurl.message || "获取播放地址失败");
 
   const audio = playurl.data?.dash?.audio;
-  if (!audio || audio.length === 0) throw new Error("未找到音频流");
-  return getAudioUrl(audio[0]);
+  const candidates = Array.isArray(audio) ? getAudioCandidates(audio) : [];
+  if (!candidates.length) throw new Error("未找到可用的音频地址");
+  await ensureBiliStreamRule();
+  return candidates;
 };
 
 const pickRandomIndex = (length: number, exclude: number) => {
@@ -88,6 +95,7 @@ const pickRandomIndex = (length: number, exclude: number) => {
 
 export const useMusicPlayer = create<MusicPlayerState>((set, get) => {
   const fail = (bvid: string, message: string) => {
+    releaseHowl();
     set({ isPlaying: false, isLoading: false, error: { bvid, message } });
   };
 
@@ -114,6 +122,59 @@ export const useMusicPlayer = create<MusicPlayerState>((set, get) => {
     }
   };
 
+  const playCandidates = (bvid: string, candidates: AudioCandidate[], token: number) => {
+    const trySource = (index: number) => {
+      const { url, qualityId } = candidates[index];
+      // 切歌、停止或换源后，旧实例的延迟回调不能再更新播放器。
+      const isCurrent = (): boolean => token === playToken && howl === instance;
+      const onLoadFailure = (reason: unknown) => {
+        if (!isCurrent()) return;
+        console.warn("音频加载失败", {
+          bvid,
+          qualityId,
+          host: new URL(url).host,
+          attempt: index + 1,
+          total: candidates.length,
+          reason,
+        });
+        if (index + 1 === candidates.length) {
+          fail(bvid, "音频加载失败，所有地址均不可用，请点击重新播放");
+          return;
+        }
+        releaseHowl();
+        set({ isPlaying: false, isLoading: true });
+        trySource(index + 1);
+      };
+
+      const instance = new Howl({
+        src: [url],
+        format: ["m4a"],
+        html5: true,
+        onplay: () => {
+          if (!isCurrent()) return;
+          clearTimeout(loadTimer);
+          set({ isPlaying: true, isLoading: false });
+        },
+        onpause: () => {
+          if (isCurrent()) set({ isPlaying: false });
+        },
+        onend: () => {
+          if (isCurrent()) handleEnd();
+        },
+        onplayerror: (_id, err) => {
+          if (!isCurrent()) return;
+          console.error("音频播放失败", { bvid, qualityId, host: new URL(url).host, reason: err });
+          fail(bvid, "音频播放失败，请点击重新播放");
+        },
+        onloaderror: (_id, err) => onLoadFailure(err),
+      });
+      howl = instance;
+      loadTimer = setTimeout(() => onLoadFailure("加载超时"), AUDIO_LOAD_TIMEOUT_MS);
+      instance.play();
+    };
+    trySource(0);
+  };
+
   return {
     playlist: [],
     source: null,
@@ -127,8 +188,8 @@ export const useMusicPlayer = create<MusicPlayerState>((set, get) => {
       if (playlist) set({ playlist, source: source ?? null });
 
       // 点击的就是当前歌曲：已暂停则继续，正在播放则保持
-      if (get().current?.bvid === track.bvid && howl) {
-        if (!get().isPlaying) howl.play();
+      if (get().current?.bvid === track.bvid && (get().isLoading || howl)) {
+        if (!get().isLoading && !get().isPlaying) howl?.play();
         return;
       }
 
@@ -137,28 +198,9 @@ export const useMusicPlayer = create<MusicPlayerState>((set, get) => {
       set({ current: track, isPlaying: false, isLoading: true, error: null });
 
       try {
-        const url = await fetchAudioUrl(track.bvid);
+        const candidates = await fetchAudioCandidates(track.bvid);
         if (token !== playToken) return;
-
-        const instance = new Howl({
-          src: [url],
-          format: ["m4a", "mp3"],
-          html5: true,
-          onplay: () => set({ isPlaying: true, isLoading: false }),
-          onpause: () => set({ isPlaying: false }),
-          onstop: () => set({ isPlaying: false }),
-          onend: handleEnd,
-          onplayerror: (_id, err) => {
-            console.error("播放错误:", err);
-            if (howl === instance) fail(track.bvid, "音频播放失败");
-          },
-          onloaderror: (_id, err) => {
-            console.error("加载错误:", err);
-            if (howl === instance) fail(track.bvid, "音频加载失败");
-          },
-        });
-        howl = instance;
-        instance.play();
+        playCandidates(track.bvid, candidates, token);
       } catch (err) {
         if (token !== playToken) return;
         console.error("播放失败:", err);

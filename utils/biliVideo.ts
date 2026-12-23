@@ -1,12 +1,12 @@
 /**
  * B 站视频信息 / 播放地址 / DASH 流下载。
  *
- * 下载在扩展页面里直接 fetch：B 站 upos CDN 只校验 Referer，public/referrer.json 的
- * DNR 规则已为扩展发往 *.bilivideo.com / *.akamaized.net 的 GET 请求补上 Referer。
+ * 下载在扩展页面里直接 fetch，下载前通过会话规则为本扩展的 CDN 请求补上 Referer。
  * PCDN 节点（*.mcdn.bilivideo.cn 等）不在规则覆盖范围内，因此按 biliAudio 的策略
  * 优先使用官方 CDN，并依次尝试 backup_url。
  */
 import { getStreamCandidates } from "./biliAudio";
+import { ensureBiliStreamRule } from "./biliRequestRules";
 import type { StreamSinkFactory } from "./videoBackupTemp";
 
 export type VideoCodecPreference = "avc" | "hevc" | "av1";
@@ -187,6 +187,7 @@ export async function downloadBiliStream(
   signal?: AbortSignal,
 ): Promise<Blob> {
   if (urls.length === 0) throw new Error("没有可用的下载地址");
+  await ensureBiliStreamRule();
   const errors: string[] = [];
   for (const url of urls) {
     signal?.throwIfAborted();
