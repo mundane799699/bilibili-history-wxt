@@ -487,7 +487,7 @@ const WebDavBackup = () => {
 
       <article
         data-tour="backup-webdav"
-        className="overflow-hidden rounded-2xl border border-line bg-white dark:border-night-line dark:bg-night-card"
+        className="rounded-2xl border border-line bg-white dark:border-night-line dark:bg-night-card"
       >
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4 dark:border-night-line">
           <div className="flex min-w-0 items-start gap-3">

@@ -269,7 +269,7 @@ export const LocalHistoryBackupPanel = () => {
   };
 
   return (
-    <section className="overflow-hidden rounded-2xl border border-line bg-white dark:border-night-line dark:bg-night-card">
+    <section className="rounded-2xl border border-line bg-white dark:border-night-line dark:bg-night-card">
       <div className="border-b border-line px-5 py-4 dark:border-night-line">
         <div className="flex items-start gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-strong dark:bg-brand/10 dark:text-brand">
