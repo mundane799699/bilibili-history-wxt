@@ -569,6 +569,42 @@ export interface UpsertHistoryOptions {
   preserveExistingOnSameView?: boolean;
 }
 
+// Fill missing optional metadata on same-view merges without overwriting existing local values.
+const backfillMissingMetadata = <T extends HistoryItem>(
+  previous: T,
+  incoming: HistoryItem,
+): { merged: T; changed: boolean } => {
+  const merged = { ...previous };
+  let changed = false;
+
+  if (previous.progress === undefined && incoming.progress !== undefined) {
+    merged.progress = incoming.progress;
+    changed = true;
+  }
+  if (previous.duration === undefined && incoming.duration !== undefined) {
+    merged.duration = incoming.duration;
+    changed = true;
+  }
+  if (previous.is_fav === undefined && incoming.is_fav !== undefined) {
+    merged.is_fav = incoming.is_fav;
+    changed = true;
+  }
+  if (!previous.cid && incoming.cid) {
+    merged.cid = incoming.cid;
+    changed = true;
+  }
+  if (!previous.tag_name && incoming.tag_name) {
+    merged.tag_name = incoming.tag_name;
+    changed = true;
+  }
+  if (!previous.uri && incoming.uri) {
+    merged.uri = incoming.uri;
+    changed = true;
+  }
+
+  return { merged, changed };
+};
+
 const resolveLatestHistoryWrite = (
   previous: HistoryItem | undefined,
   event: HistoryEvent,
@@ -578,11 +614,13 @@ const resolveLatestHistoryWrite = (
     if (previous.view_at > event.view_at) return null;
     if (previous.view_at === event.view_at) {
       if (options.preserveExistingOnSameView) {
-        if (
-          options.markUploaded &&
-          previous.business === event.business &&
-          previous.uploaded !== true
-        ) {
+        if (previous.business !== event.business) return null;
+        const { merged, changed } = backfillMissingMetadata(previous, event);
+        if (changed) {
+          const uploaded = options.markUploaded ? true : previous.uploaded === true;
+          return { item: { ...merged, uploaded }, countsAsMerge: true, isNewView: false };
+        }
+        if (options.markUploaded && previous.uploaded !== true) {
           // Confirm local record is already synced to cloud without overwriting local fields.
           return { item: { ...previous, uploaded: true }, countsAsMerge: false, isNewView: false };
         }
@@ -592,7 +630,8 @@ const resolveLatestHistoryWrite = (
     }
   }
   const sameView = previous?.business === event.business && previous.view_at === event.view_at;
-  const uploaded = options.markUploaded ? true : sameView && previous?.uploaded === true;
+  // Reset uploaded when a local snapshot changes (e.g. progress or is_fav updated) so cloud sync picks it up.
+  const uploaded = Boolean(options.markUploaded);
   return {
     item: historyEventToItem(event, uploaded),
     countsAsMerge: true,
@@ -665,11 +704,16 @@ export const upsertHistorySnapshots = async (
         writes.push(
           requestResult<HistoryEvent | undefined>(eventStore.get(event.event_id)).then(
             (previous) => {
-              if (
-                previous &&
-                (options.preserveExistingOnSameView || sameSnapshot(previous, event))
-              ) {
-                return;
+              if (previous) {
+                if (options.preserveExistingOnSameView) {
+                  const { merged, changed } = backfillMissingMetadata(previous, event);
+                  if (!changed) return;
+                  eventStore.put(merged);
+                  counts.updatedEvents++;
+                  mergedEventIds.add(event.event_id);
+                  return;
+                }
+                if (sameSnapshot(previous, event)) return;
               }
               eventStore.put({ ...event, observed_at: previous?.observed_at ?? event.observed_at });
               if (previous) counts.updatedEvents++;

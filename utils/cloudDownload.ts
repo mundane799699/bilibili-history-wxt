@@ -47,6 +47,17 @@ const toPositiveSafeInt = (value: unknown): number | null => {
   return Number.isSafeInteger(num) && num > 0 ? num : null;
 };
 
+const toSafeIntAtLeast = (value: unknown, min: number): number | null => {
+  if (value === null || value === undefined || value === "") return null;
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num >= min ? num : null;
+};
+
+const toOptionalBoolean = (value: unknown): boolean | null => {
+  if (typeof value === "boolean") return value;
+  return null;
+};
+
 /**
  * Adapter that converts a server history row into a local HistoryItem,
  * stripping backend-only columns and normalizing nullable fields.
@@ -84,6 +95,18 @@ export const normalizeCloudHistoryRecord = (record: CloudHistoryRecord): History
   }
   if (typeof record.uri === "string" && record.uri.length > 0) {
     item.uri = record.uri;
+  }
+  const progress = toSafeIntAtLeast(record.progress, -1);
+  if (progress !== null) {
+    item.progress = progress;
+  }
+  const duration = toSafeIntAtLeast(record.duration, 0);
+  if (duration !== null) {
+    item.duration = duration;
+  }
+  const isFav = toOptionalBoolean(record.is_fav);
+  if (isFav !== null) {
+    item.is_fav = isFav;
   }
   return item;
 };

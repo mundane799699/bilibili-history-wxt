@@ -13,6 +13,9 @@ export interface CloudHistoryRecord {
   uri: string | null;
   author_name: string | null;
   author_mid: number | string | null;
+  progress?: number | null;
+  duration?: number | null;
+  is_fav?: boolean | null;
 }
 
 export interface CloudHistoryPagination {
@@ -30,8 +33,9 @@ export interface CloudHistoryPageResponse {
 }
 
 export const uploadBatchHistory = async (batch: HistoryItem[]) => {
-  // Upload directly without field transformation.
-  const response = await apiClient.post("/api/history", batch);
+  // Strip local-only upload marker before sending snapshots to /api/history.
+  const payload = batch.map(({ uploaded: _uploaded, ...record }) => record);
+  const response = await apiClient.post("/api/history", payload);
   return response;
 };
 
