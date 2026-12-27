@@ -560,16 +560,57 @@ const snapshotFields: (keyof Omit<HistoryItem, "uploaded">)[] = [
 const sameSnapshot = (a: HistoryItem, b: HistoryItem) =>
   snapshotFields.every((key) => a[key] === b[key]);
 
+export interface UpsertHistoryOptions {
+  recordVisits?: boolean;
+  legacyDeletedIds?: ReadonlySet<number>;
+  /** Mark inserted or updated latest history items as already uploaded to cloud. */
+  markUploaded?: boolean;
+  /** Keep existing local snapshot when view_at matches to preserve local-only fields. */
+  preserveExistingOnSameView?: boolean;
+}
+
+const resolveLatestHistoryWrite = (
+  previous: HistoryItem | undefined,
+  event: HistoryEvent,
+  options: UpsertHistoryOptions,
+): { item: HistoryItem; countsAsMerge: boolean; isNewView: boolean } | null => {
+  if (previous) {
+    if (previous.view_at > event.view_at) return null;
+    if (previous.view_at === event.view_at) {
+      if (options.preserveExistingOnSameView) {
+        if (
+          options.markUploaded &&
+          previous.business === event.business &&
+          previous.uploaded !== true
+        ) {
+          // Confirm local record is already synced to cloud without overwriting local fields.
+          return { item: { ...previous, uploaded: true }, countsAsMerge: false, isNewView: false };
+        }
+        return null;
+      }
+      if (sameSnapshot(previous, event)) return null;
+    }
+  }
+  const sameView = previous?.business === event.business && previous.view_at === event.view_at;
+  const uploaded = options.markUploaded ? true : sameView && previous?.uploaded === true;
+  return {
+    item: historyEventToItem(event, uploaded),
+    countsAsMerge: true,
+    isNewView: !sameView,
+  };
+};
+
 export const upsertHistorySnapshots = async (
   history: HistoryItem[],
   source: HistoryEventSource = "bilibili",
-  options: { recordVisits?: boolean; legacyDeletedIds?: ReadonlySet<number> } = {},
+  options: UpsertHistoryOptions = {},
 ) => {
   const counts = {
     newEvents: 0,
     updatedEvents: 0,
     newViews: 0,
     updatedLatest: 0,
+    mergedCount: 0,
     skippedByTombstone: 0,
   };
   if (!history.length) return counts;
@@ -590,7 +631,7 @@ export const upsertHistorySnapshots = async (
   try {
     const tombstoneStore = tx.objectStore("historyTombstones");
     const tombstones =
-      source === "bilibili"
+      source === "bilibili" || source === "cloud"
         ? await readPageTombstones(tombstoneStore, events)
         : await requestResult<HistoryTombstone[]>(tombstoneStore.getAll());
     const blocked = indexTombstones(tombstones);
@@ -606,14 +647,17 @@ export const upsertHistorySnapshots = async (
       if (!current || event.view_at >= current.view_at) latest.set(event.id, event);
     }
 
+    const mergedEventIds = new Set<string>();
     const latestStore = tx.objectStore("history");
     const writes = Array.from(latest.values(), async (event) => {
       const previous = await requestResult<HistoryItem | undefined>(latestStore.get(event.id));
-      if (previous && (previous.view_at > event.view_at || sameSnapshot(previous, event))) return;
-      const sameView = previous?.business === event.business && previous.view_at === event.view_at;
-      latestStore.put(historyEventToItem(event, sameView && previous.uploaded === true));
-      if (!sameView) counts.newViews++;
+      const write = resolveLatestHistoryWrite(previous, event, options);
+      if (!write) return;
+      latestStore.put(write.item);
+      if (!write.countsAsMerge) return;
+      if (write.isNewView) counts.newViews++;
       counts.updatedLatest++;
+      mergedEventIds.add(event.event_id);
     });
     if (recordVisits) {
       const eventStore = tx.objectStore("historyEvents");
@@ -621,16 +665,23 @@ export const upsertHistorySnapshots = async (
         writes.push(
           requestResult<HistoryEvent | undefined>(eventStore.get(event.event_id)).then(
             (previous) => {
-              if (previous && sameSnapshot(previous, event)) return;
+              if (
+                previous &&
+                (options.preserveExistingOnSameView || sameSnapshot(previous, event))
+              ) {
+                return;
+              }
               eventStore.put({ ...event, observed_at: previous?.observed_at ?? event.observed_at });
               if (previous) counts.updatedEvents++;
               else counts.newEvents++;
+              mergedEventIds.add(event.event_id);
             },
           ),
         );
       }
     }
     await Promise.all([...writes, done]);
+    counts.mergedCount = mergedEventIds.size;
     return counts;
   } catch (error) {
     try {

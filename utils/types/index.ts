@@ -18,7 +18,7 @@ export interface HistoryItem {
 
 export type HistoryDisplayMode = "content" | "visit";
 
-export type HistoryEventSource = "bilibili" | "legacy-import" | "webdav" | "migration";
+export type HistoryEventSource = "bilibili" | "legacy-import" | "webdav" | "migration" | "cloud";
 
 export interface HistoryEvent extends Omit<HistoryItem, "uploaded"> {
   event_id: string;
