@@ -16,6 +16,7 @@ import {
   LOCAL_HISTORY_BACKUP_LAST_ERROR,
   LOCAL_HISTORY_BACKUP_LAST_FILE_NAME,
   LOCAL_HISTORY_BACKUP_LAST_RECORD_COUNT,
+  LOCAL_HISTORY_BACKUP_LAST_CONTENT_COUNT,
   LOCAL_HISTORY_BACKUP_LAST_SUCCESS_AT,
   LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION,
   LOCAL_HISTORY_BACKUP_RETENTION_COUNT,
@@ -55,6 +56,7 @@ export const LocalHistoryBackupPanel = () => {
   const [lastAttemptAt, setLastAttemptAt] = useState(0);
   const [lastSuccessAt, setLastSuccessAt] = useState(0);
   const [lastFileName, setLastFileName] = useState("");
+  const [lastContentCount, setLastContentCount] = useState<number | null>(null);
   const [lastRecordCount, setLastRecordCount] = useState(0);
   const [lastError, setLastError] = useState("");
   const [cleanupWarning, setCleanupWarning] = useState("");
@@ -75,6 +77,7 @@ export const LocalHistoryBackupPanel = () => {
       storedLastSuccess,
       storedLastFile,
       storedRecordCount,
+      storedContentCount,
       storedError,
       storedCleanupWarning,
       storedNeedsPermission,
@@ -94,6 +97,7 @@ export const LocalHistoryBackupPanel = () => {
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_SUCCESS_AT, 0),
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_FILE_NAME, ""),
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_RECORD_COUNT, 0),
+      getStorageValue<number | null>(LOCAL_HISTORY_BACKUP_LAST_CONTENT_COUNT, null),
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_ERROR, ""),
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_CLEANUP_WARNING, ""),
       getStorageValue(LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION, false),
@@ -108,6 +112,7 @@ export const LocalHistoryBackupPanel = () => {
     setLastSuccessAt(Number(storedLastSuccess));
     setLastFileName(String(storedLastFile));
     setLastRecordCount(Number(storedRecordCount));
+    setLastContentCount(storedContentCount);
     setLastError(String(storedError));
     setCleanupWarning(String(storedCleanupWarning));
 
@@ -522,8 +527,11 @@ export const LocalHistoryBackupPanel = () => {
               )}
               {lastSuccessAt > 0 && backupItems.history && (
                 <div className="flex justify-between gap-3">
-                  <dt>观看次数</dt>
-                  <dd className="tabular-nums">{lastRecordCount.toLocaleString()} 次</dd>
+                  <dt>历史记录</dt>
+                  <dd className="tabular-nums">
+                    {lastContentCount !== null && `${lastContentCount.toLocaleString()} 个内容 / `}
+                    {lastRecordCount.toLocaleString()} 次观看
+                  </dd>
                 </div>
               )}
               {!lastSuccessAt && lastAttemptAt > 0 && (

@@ -48,7 +48,8 @@ export interface HistoryCursor {
 
 export interface HistoryV2Backup {
   schemaVersion: 2;
-  events: HistoryEvent[];
+  /** WebDAV 的独立文件用 snapshot_only 标记只需还原到 history 的快照。 */
+  events: (HistoryEvent & { snapshot_only?: true })[];
   tombstones: HistoryTombstone[];
   updatedAt: number;
 }

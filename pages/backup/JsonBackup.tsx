@@ -29,7 +29,7 @@ import {
   mergeHistoryV2Backup,
 } from "@/utils/db";
 import { HistoryItem, HistoryV2Backup, LikedMusic } from "@/utils/types";
-import { DATA_ITEMS } from "./dataItems";
+import { DATA_ITEMS } from "@/utils/backupDataItems";
 import { BackupPageHeader, BackupPageLayout } from "./BackupPageHeader";
 
 const JsonBackup = () => {

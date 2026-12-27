@@ -1,10 +1,11 @@
 /**
- * WebDAV 自动同步的增量传输：记录每个远端文件的指纹和内容哈希，
+ * WebDAV 双向同步的增量传输：记录每个远端文件的指纹和内容哈希，
  * 远端没变就不下载，本地内容和远端一致就不上传，避免每次同步都全量传输。
  */
 
 import { WEBDAV_TRANSFER_STATE } from "./constants";
 import { getStorageValue, setStorageValue } from "./storage";
+import type { HistoryV2Backup } from "./types";
 import { WebDavConfig, downloadFile, listRemoteFiles, uploadFile } from "./webdav";
 
 interface TransferFileState {
@@ -14,6 +15,9 @@ interface TransferFileState {
   hash: string;
   /** 远端文件包含的记录数，用于发现本地数据丢失 */
   count: number;
+  /** 历史文件可同时含有观看事件和仅按视频保存的最新记录。 */
+  contentCount?: number;
+  tombstoneCount?: number;
 }
 
 interface TransferState {
@@ -23,20 +27,24 @@ interface TransferState {
 }
 
 /** 从文件数据中提取参与比较的内容和记录数 */
-export type TransferDigest = (data: any) => { content: string; count: number };
+export type TransferDigest = (
+  data: any,
+) => Pick<TransferFileState, "count" | "contentCount" | "tombstoneCount"> & { content: string };
 
 export const digestArray: TransferDigest = (data: unknown[]) => ({
   content: JSON.stringify(data),
   count: data.length,
 });
 
-export const digestHistoryV2: TransferDigest = (data: {
-  events?: unknown[];
-  tombstones?: unknown[];
-}) => ({
-  content: JSON.stringify({ events: data.events ?? [], tombstones: data.tombstones ?? [] }),
-  count: data.events?.length ?? 0,
-});
+export const digestHistoryV2: TransferDigest = ({ events, tombstones = [] }: HistoryV2Backup) => {
+  const ids = new Set(events.map((event) => event.id));
+  return {
+    content: JSON.stringify({ events, tombstones }),
+    count: events.reduce((n, event) => n + (event.snapshot_only ? 0 : 1), 0),
+    contentCount: ids.size,
+    tombstoneCount: tombstones.length,
+  };
+};
 
 const sha256Hex = async (text: string): Promise<string> => {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -61,7 +69,7 @@ export const createWebDavTransferSession = async (config: WebDavConfig) => {
     file: string,
     options: {
       digest: TransferDigest;
-      getLocalCount: () => Promise<number>;
+      hasLocalData: (known: TransferFileState) => Promise<boolean>;
       merge: (data: any) => Promise<unknown>;
     },
   ): Promise<void> => {
@@ -75,7 +83,7 @@ export const createWebDavTransferSession = async (config: WebDavConfig) => {
     if (
       known?.fingerprint &&
       known.fingerprint === fingerprint &&
-      (await options.getLocalCount()) >= known.count
+      (await options.hasLocalData(known))
     ) {
       stats.skippedDownloads += 1;
       return;
@@ -88,8 +96,12 @@ export const createWebDavTransferSession = async (config: WebDavConfig) => {
     }
     const data = JSON.parse(text);
     await options.merge(data);
-    const { content, count } = options.digest(data);
-    state.files[file] = { fingerprint: fingerprint || null, hash: await sha256Hex(content), count };
+    const { content, ...counts } = options.digest(data);
+    state.files[file] = {
+      fingerprint: fingerprint || null,
+      hash: await sha256Hex(content),
+      ...counts,
+    };
     stats.downloaded += 1;
   };
 
@@ -99,7 +111,7 @@ export const createWebDavTransferSession = async (config: WebDavConfig) => {
     data: unknown,
     options: { digest: TransferDigest; body?: string },
   ): Promise<void> => {
-    const { content, count } = options.digest(data);
+    const { content, ...counts } = options.digest(data);
     const hash = await sha256Hex(content);
     if (state.files[file]?.hash === hash) {
       stats.skippedUploads += 1;
@@ -109,7 +121,7 @@ export const createWebDavTransferSession = async (config: WebDavConfig) => {
     if (!(await uploadFile(config, file, options.body ?? JSON.stringify(data)))) {
       throw new Error(`WebDAV 上传 ${file} 失败`);
     }
-    state.files[file] = { fingerprint: null, hash, count };
+    state.files[file] = { fingerprint: null, hash, ...counts };
     uploadedFiles.push(file);
     stats.uploaded += 1;
   };

@@ -12,6 +12,7 @@ import {
   LOCAL_HISTORY_BACKUP_LAST_ERROR,
   LOCAL_HISTORY_BACKUP_LAST_FILE_NAME,
   LOCAL_HISTORY_BACKUP_LAST_RECORD_COUNT,
+  LOCAL_HISTORY_BACKUP_LAST_CONTENT_COUNT,
   LOCAL_HISTORY_BACKUP_LAST_SUCCESS_AT,
   LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION,
   LOCAL_HISTORY_BACKUP_RETENTION_COUNT,
@@ -268,9 +269,13 @@ export const runLocalHistoryBackup = async (
     LOCAL_HISTORY_BACKUP_LAST_RECORD_COUNT,
     0,
   );
+  const previousContentCount = await getStorageValue<number>(
+    LOCAL_HISTORY_BACKUP_LAST_CONTENT_COUNT,
+    0,
+  );
   const emptyHistoryAnomaly =
     backupData.includesHistory &&
-    previousRecordCount > 0 &&
+    (previousRecordCount > 0 || previousContentCount > 0) &&
     backupData.contentCount === 0 &&
     backupData.eventCount === 0;
   if (!allowEmpty && emptyHistoryAnomaly) {
@@ -323,6 +328,9 @@ export const runLocalHistoryBackup = async (
   await setStorageValues({
     [LOCAL_HISTORY_BACKUP_LAST_SUCCESS_AT]: completedAt,
     [LOCAL_HISTORY_BACKUP_LAST_FILE_NAME]: fileName,
+    [LOCAL_HISTORY_BACKUP_LAST_CONTENT_COUNT]: backupData.includesHistory
+      ? backupData.contentCount
+      : previousContentCount,
     [LOCAL_HISTORY_BACKUP_LAST_RECORD_COUNT]: backupData.includesHistory
       ? backupData.recordCount
       : previousRecordCount,

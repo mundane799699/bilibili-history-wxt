@@ -26,6 +26,8 @@ export const HISTORY_LOAD_MODE = "history_load_mode";
 export const HISTORY_PAGE_SIZE = "history_page_size";
 // history list semantics: "content" keeps one latest row per item; "visit" shows observed views
 export const HISTORY_DISPLAY_MODE = "history_display_mode";
+// 从 B 站同步时额外保存每次观看，默认关闭。与列表显示方式独立。
+export const HISTORY_VISIT_SYNC_ENABLED = "history_visit_sync_enabled";
 // whether the history page search and filter row is expanded, default true
 export const HISTORY_TOOLBAR_EXPANDED = "history_toolbar_expanded";
 // newest API view_at from the last complete history sync
@@ -50,6 +52,7 @@ export const LOCAL_HISTORY_BACKUP_LAST_ATTEMPT_AT = "localHistoryBackupLastAttem
 export const LOCAL_HISTORY_BACKUP_LAST_SUCCESS_AT = "localHistoryBackupLastSuccessAt";
 export const LOCAL_HISTORY_BACKUP_LAST_FILE_NAME = "localHistoryBackupLastFileName";
 export const LOCAL_HISTORY_BACKUP_LAST_RECORD_COUNT = "localHistoryBackupLastRecordCount";
+export const LOCAL_HISTORY_BACKUP_LAST_CONTENT_COUNT = "localHistoryBackupLastContentCount";
 export const LOCAL_HISTORY_BACKUP_LAST_ERROR = "localHistoryBackupLastError";
 export const LOCAL_HISTORY_BACKUP_LAST_CLEANUP_WARNING = "localHistoryBackupLastCleanupWarning";
 export const LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION = "localHistoryBackupNeedsPermission";

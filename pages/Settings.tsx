@@ -2,7 +2,7 @@ import { PageHeader } from "@/components/ui/Primitives";
 import { useState, useEffect } from "react";
 import { Check, HardDrive, RefreshCw } from "lucide-react";
 import { clearAllDatabaseTables, getTotalHistoryCount } from "../utils/db";
-import { getStorageValue, setStorageValue } from "../utils/storage";
+import { getStorageValue, setStorageValue, setStorageValues } from "../utils/storage";
 import {
   IS_SYNC_DELETE,
   SYNC_INTERVAL,
@@ -10,6 +10,8 @@ import {
   HIDDEN_MENUS,
   DATE_SELECTION_MODE,
   HISTORY_LOAD_MODE,
+  HISTORY_DISPLAY_MODE,
+  HISTORY_VISIT_SYNC_ENABLED,
   FIRST_RUN_GUIDE_COMPLETED,
   HISTORY_EVENT_MIGRATION_REPORT,
 } from "../utils/constants";
@@ -33,6 +35,7 @@ const Settings = () => {
   const [resetStatus, setResetStatus] = useState("");
 
   const [syncInterval, setSyncInterval] = useState<number | string>(30);
+  const [syncVisits, setSyncVisits] = useState(false);
   const [storageHealth, setStorageHealth] = useState<StorageHealthReport | null>(null);
   const [isCheckingStorage, setIsCheckingStorage] = useState(false);
   const [storageHealthError, setStorageHealthError] = useState("");
@@ -72,6 +75,7 @@ const Settings = () => {
       const syncDeleteFromBilibili = await getStorageValue(IS_SYNC_DELETE_FROM_BILIBILI, true);
       const menus = await getStorageValue<string[]>(HIDDEN_MENUS, []);
       const storedSyncInterval = await getStorageValue(SYNC_INTERVAL, 30);
+      const storedSyncVisits = await getStorageValue(HISTORY_VISIT_SYNC_ENABLED, false);
       const storedDateMode = await getStorageValue(DATE_SELECTION_MODE, "range");
       const storedHistoryLoadMode = await getStorageValue(HISTORY_LOAD_MODE, "pagination");
       const migrationReport = await getStorageValue<{ skipped?: number }>(
@@ -85,6 +89,7 @@ const Settings = () => {
         menus.includes("WebDAV") && !menus.includes("数据备份") ? [...menus, "数据备份"] : menus,
       );
       setSyncInterval(storedSyncInterval);
+      setSyncVisits(storedSyncVisits);
       setDateSelectionMode(storedDateMode as "range" | "single");
       setHistoryLoadMode(storedHistoryLoadMode as "pagination" | "scroll");
       setHistoryMigrationSkipped(Number(migrationReport.skipped) || 0);
@@ -92,6 +97,18 @@ const Settings = () => {
     loadSettings();
     void refreshStorageHealth();
   }, []);
+
+  const handleSyncVisitsChange = async (enabled: boolean) => {
+    try {
+      await setStorageValues({
+        [HISTORY_VISIT_SYNC_ENABLED]: enabled,
+        ...(!enabled && { [HISTORY_DISPLAY_MODE]: "content" }),
+      });
+      setSyncVisits(enabled);
+    } catch {
+      toast.error("保存按观看同步设置失败，请重试");
+    }
+  };
 
   const handleSyncDeleteChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const newValue = e.target.checked;
@@ -388,6 +405,38 @@ const Settings = () => {
                 </button>
               </div>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-line bg-white p-5 shadow-sm dark:border-night-line dark:bg-night-card">
+            <div>
+              <h3
+                id="visit-sync-title"
+                className="text-base font-medium text-ink dark:text-night-text"
+              >
+                按观看同步
+              </h3>
+              <p
+                id="visit-sync-description"
+                className="mt-1 text-xs leading-5 text-ink-muted dark:text-night-muted"
+              >
+                开启后，同步时会分别保存不同时间的观看记录，历史页可切换「按视频」和「按观看」。关闭后只更新和显示每个视频的最新记录，已有观看记录会保留，重新开启后可查看。
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-labelledby="visit-sync-title"
+              aria-describedby="visit-sync-description"
+              aria-checked={syncVisits}
+              onClick={() => void handleSyncVisitsChange(!syncVisits)}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 ${
+                syncVisits ? "bg-brand" : "bg-ink-faint/40 dark:bg-night-line"
+              }`}
+            >
+              <span
+                className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${syncVisits ? "translate-x-[22px]" : "translate-x-0.5"}`}
+              />
+            </button>
           </div>
 
           {/* 同步删除：插件 -> B站 */}

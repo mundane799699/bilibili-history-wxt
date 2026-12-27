@@ -23,6 +23,7 @@ import {
   DATE_SELECTION_MODE,
   GRID_COLUMNS,
   HISTORY_DISPLAY_MODE,
+  HISTORY_VISIT_SYNC_ENABLED,
   HISTORY_LOAD_MODE,
   HISTORY_PAGE_SIZE,
   HISTORY_TOOLBAR_EXPANDED,
@@ -70,7 +71,10 @@ export const History: React.FC = () => {
   const [totalHistoryCount, setTotalHistoryCount] = useState(0);
   const [dateSelectionMode, setDateSelectionMode] = useState<"range" | "single">("range");
   const [gridColumns, setGridColumns] = useState<number | "auto">(4);
-  const [displayMode, setDisplayMode] = useState<HistoryDisplayMode>("content");
+  const [preferredMode, setPreferredMode] = useState<HistoryDisplayMode>("content");
+  const [syncVisits, setSyncVisits] = useState(false);
+  // 旧版可能保存了“按观看”偏好，关闭同步时列表、计数和删除都应使用按视频模式。
+  const displayMode = syncVisits ? preferredMode : "content";
   // null means the stored value is not loaded yet
   const [loadMode, setLoadMode] = useState<"pagination" | "scroll" | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
@@ -84,6 +88,7 @@ export const History: React.FC = () => {
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const observerRef = useRef<IntersectionObserver | null>(null);
   const isLoadingRef = useRef<boolean>(false);
+  const activeMode = useRef<HistoryDisplayMode>("content");
   const historyRef = useRef<HistoryListItem[]>([]);
   const hasMoreRef = useRef(true);
 
@@ -101,13 +106,25 @@ export const History: React.FC = () => {
     getStorageValue<number>(HISTORY_PAGE_SIZE, DEFAULT_PAGE_SIZE).then((size) => {
       setPageSize(size);
     });
-    getStorageValue(HISTORY_LOAD_MODE, "pagination").then((mode) => {
-      setLoadMode(mode as "pagination" | "scroll");
+    Promise.all([
+      getStorageValue<"pagination" | "scroll">(HISTORY_LOAD_MODE, "pagination"),
+      getStorageValue<HistoryDisplayMode>(HISTORY_DISPLAY_MODE, "content"),
+      getStorageValue(HISTORY_VISIT_SYNC_ENABLED, false),
+    ]).then(([load, mode, enabled]) => {
+      setPreferredMode(enabled && mode === "visit" ? "visit" : "content");
+      setSyncVisits(enabled);
+      setLoadMode(load);
     });
-    getStorageValue<HistoryDisplayMode>(HISTORY_DISPLAY_MODE, "content").then((mode) => {
-      setDisplayMode(mode === "visit" ? "visit" : "content");
-    });
+    const onChange = (changes: Record<string, { newValue?: unknown }>, area: string) => {
+      if (area === "local" && HISTORY_VISIT_SYNC_ENABLED in changes) {
+        const enabled = changes[HISTORY_VISIT_SYNC_ENABLED].newValue === true;
+        setSyncVisits(enabled);
+        if (!enabled) setPreferredMode("content");
+      }
+    };
+    browser.storage.onChanged.addListener(onChange);
     getStorageValue(HISTORY_TOOLBAR_EXPANDED, true).then(setIsToolbarExpanded);
+    return () => browser.storage.onChanged.removeListener(onChange);
   }, []);
 
   useEffect(() => {
@@ -161,6 +178,7 @@ export const History: React.FC = () => {
         searchType,
         displayMode,
       );
+      if (activeMode.current !== displayMode) return false;
 
       if (isAppend) {
         setHistory((prev) => [...prev, ...items]);
@@ -177,8 +195,10 @@ export const History: React.FC = () => {
       setLoadError("历史记录加载失败，请检查本地数据后重试。");
       return false;
     } finally {
-      setIsLoading(false);
-      isLoadingRef.current = false;
+      if (activeMode.current === displayMode) {
+        setIsLoading(false);
+        isLoadingRef.current = false;
+      }
     }
   };
 
@@ -205,6 +225,7 @@ export const History: React.FC = () => {
         searchType,
         displayMode,
       );
+      if (activeMode.current !== displayMode) return false;
 
       setHistory(items);
       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -216,8 +237,10 @@ export const History: React.FC = () => {
       setLoadError("历史记录加载失败，请检查本地数据后重试。");
       return false;
     } finally {
-      setIsLoading(false);
-      isLoadingRef.current = false;
+      if (activeMode.current === displayMode) {
+        setIsLoading(false);
+        isLoadingRef.current = false;
+      }
     }
   };
 
@@ -235,6 +258,13 @@ export const History: React.FC = () => {
     // wait until the stored load mode is resolved to avoid a duplicated first load
     if (loadMode === null) {
       return;
+    }
+    if (activeMode.current !== displayMode) {
+      activeMode.current = displayMode;
+      isLoadingRef.current = false;
+      setCurrentPage(1);
+      setHistory([]);
+      historyRef.current = [];
     }
     void reload();
   }, [
@@ -257,7 +287,7 @@ export const History: React.FC = () => {
 
   const getTotalCount = async () => {
     const count = await getTotalHistoryCount(displayMode);
-    setTotalHistoryCount(count);
+    if (activeMode.current === displayMode) setTotalHistoryCount(count);
     return count;
   };
 
@@ -288,12 +318,9 @@ export const History: React.FC = () => {
   };
 
   const handleDisplayModeChange = async (mode: HistoryDisplayMode) => {
-    if (mode === displayMode) return;
+    if (!syncVisits || mode === displayMode) return;
     await setStorageValue(HISTORY_DISPLAY_MODE, mode);
-    setCurrentPage(1);
-    setHistory([]);
-    historyRef.current = [];
-    setDisplayMode(mode);
+    setPreferredMode(mode);
   };
 
   const handleHistoryDelete = (deletedItem: HistoryListItem) => {
@@ -557,32 +584,34 @@ export const History: React.FC = () => {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <div
-                    className="inline-flex h-10 shrink-0 items-center rounded-lg border border-line bg-wash p-1 text-sm dark:border-night-line dark:bg-night-card"
-                    role="group"
-                    aria-label="历史记录显示方式"
-                  >
-                    {(
-                      [
-                        { value: "content", label: "按视频" },
-                        { value: "visit", label: "按观看" },
-                      ] as const
-                    ).map((option) => (
-                      <button
-                        key={option.value}
-                        type="button"
-                        onClick={() => void handleDisplayModeChange(option.value)}
-                        aria-pressed={displayMode === option.value}
-                        className={`h-8 rounded-md px-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
-                          displayMode === option.value
-                            ? "bg-white font-medium text-brand-strong shadow-sm dark:bg-night-line dark:text-brand"
-                            : "text-ink-soft hover:text-ink dark:text-night-muted dark:hover:text-white"
-                        }`}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
+                  {syncVisits && (
+                    <div
+                      className="inline-flex h-10 shrink-0 items-center rounded-lg border border-line bg-wash p-1 text-sm dark:border-night-line dark:bg-night-card"
+                      role="group"
+                      aria-label="历史记录显示方式"
+                    >
+                      {(
+                        [
+                          { value: "content", label: "按视频" },
+                          { value: "visit", label: "按观看" },
+                        ] as const
+                      ).map((option) => (
+                        <button
+                          key={option.value}
+                          type="button"
+                          onClick={() => void handleDisplayModeChange(option.value)}
+                          aria-pressed={displayMode === option.value}
+                          className={`h-8 rounded-md px-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                            displayMode === option.value
+                              ? "bg-white font-medium text-brand-strong shadow-sm dark:bg-night-line dark:text-brand"
+                              : "text-ink-soft hover:text-ink dark:text-night-muted dark:hover:text-white"
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                   <div className="relative">
                     <button

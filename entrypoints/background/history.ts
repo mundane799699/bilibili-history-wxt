@@ -5,11 +5,16 @@ import {
   HAS_FULL_SYNC,
   HISTORY_LAST_SYNC,
   HISTORY_SYNC_WATERMARK_VIEW_AT,
+  HISTORY_VISIT_SYNC_ENABLED,
   IS_SYNC_DELETE_FROM_BILIBILI,
   SYNC_INTERVAL,
 } from "@/utils/constants";
-import { deleteHistoryContent, upsertHistorySnapshots } from "@/utils/db";
-import { getStorageValue, setStorageValue } from "@/utils/storage";
+import {
+  deleteHistoryContent,
+  getInitialHistoryWatermark,
+  upsertHistorySnapshots,
+} from "@/utils/db";
+import { getStorageValue, setStorageValues } from "@/utils/storage";
 import type {
   HistoryItem,
   HistorySyncProgress,
@@ -85,7 +90,16 @@ export async function syncHistory(
   isFullSync: boolean,
 ): Promise<Pick<HistorySyncProgress, "fetchedItems" | "newItems">> {
   const sessdata = await getSessdata();
-  const previousWatermark = await getStorageValue<number>(HISTORY_SYNC_WATERMARK_VIEW_AT, 0);
+  const [storedWatermark, recordVisits] = await Promise.all([
+    getStorageValue<number>(HISTORY_SYNC_WATERMARK_VIEW_AT, 0),
+    getStorageValue(HISTORY_VISIT_SYNC_ENABLED, false),
+  ]);
+  // 旧版本没有水位。仅参考上次成功同步前的本地历史，不能把中断时已写入的首页当作新边界。
+  const previousWatermark =
+    storedWatermark ||
+    (isFullSync
+      ? 0
+      : await getInitialHistoryWatermark(await getStorageValue<number>(HISTORY_LAST_SYNC, 0)));
   let newestViewAt = previousWatermark;
   let cursor: HistoryCursor = { max: 0, view_at: 0 };
   console.log(`${syncModeLabel(isFullSync)}同步开始`);
@@ -125,7 +139,9 @@ export async function syncHistory(
       cursor = data.cursor;
 
       const snapshots = list.map(toHistorySnapshot);
-      const { newEvents } = await upsertHistorySnapshots(snapshots, "bilibili");
+      const { newEvents, newViews } = await upsertHistorySnapshots(snapshots, "bilibili", {
+        recordVisits,
+      });
 
       const viewTimes = getValidViewTimes(snapshots);
       newestViewAt = Math.max(newestViewAt, ...viewTimes);
@@ -133,7 +149,7 @@ export async function syncHistory(
       await reportProgress({
         pages: page,
         fetchedItems: progress.fetchedItems + snapshots.length,
-        newItems: progress.newItems + newEvents,
+        newItems: progress.newItems + (recordVisits ? newEvents : newViews),
         newestViewAt: Math.max(progress.newestViewAt, ...viewTimes),
         oldestViewAt: viewTimes.length > 0 ? Math.min(...viewTimes) : progress.oldestViewAt,
       });
@@ -156,9 +172,11 @@ export async function syncHistory(
   }
   console.log(`${syncModeLabel(isFullSync)}同步结束`);
 
-  if (isFullSync) await setStorageValue(HAS_FULL_SYNC, true);
-  if (newestViewAt > 0) await setStorageValue(HISTORY_SYNC_WATERMARK_VIEW_AT, newestViewAt);
-  await setStorageValue(HISTORY_LAST_SYNC, Date.now());
+  await setStorageValues({
+    ...(isFullSync && { [HAS_FULL_SYNC]: true }),
+    ...(newestViewAt > 0 && { [HISTORY_SYNC_WATERMARK_VIEW_AT]: newestViewAt }),
+    [HISTORY_LAST_SYNC]: Date.now(),
+  });
   await reportProgress({ status: "success" });
 
   return { fetchedItems: progress.fetchedItems, newItems: progress.newItems };

@@ -38,17 +38,15 @@ import {
   sealWebDavConfig,
 } from "@/utils/webdav";
 import {
-  getAllHistory,
   smartMergeHistory,
   getDeletedHistoryIds,
-  getHistoryV2Backup,
+  getWebDavHistoryBackup,
   mergeHistoryV2Backup,
 } from "@/utils/db";
 import { Select } from "@/components/Select";
-import { DATA_ITEMS } from "./dataItems";
+import { HISTORY_V2_FILE, syncWebDavItems } from "@/utils/webdavSync";
+import { DATA_ITEMS } from "@/utils/backupDataItems";
 import { BackupPageHeader, BackupPageLayout } from "./BackupPageHeader";
-
-const HISTORY_V2_FILE = "history-v2.json";
 
 /** 自动同步间隔，单位分钟 */
 const AUTO_SYNC_INTERVAL_OPTIONS = [
@@ -89,13 +87,12 @@ const mergeRemoteHistoryFiles = async (
 const uploadHistoryFiles = async (
   config: WebDavConfig,
 ): Promise<{ contentCount: number; eventCount: number }> => {
-  const history = await getAllHistory();
-  const v2 = await getHistoryV2Backup();
+  const { backup: v2, contentCount, eventCount } = await getWebDavHistoryBackup();
   // 只上传 v2 文件；旧版 history.json 不再写入，恢复时仍会读取以合并历史遗留数据
   if (!(await uploadFile(config, HISTORY_V2_FILE, JSON.stringify(v2)))) {
     throw new Error("上传历史记录失败");
   }
-  return { contentCount: history.length, eventCount: v2.events.length };
+  return { contentCount, eventCount };
 };
 
 let webDavOperation: Promise<void> | null = null;
@@ -298,53 +295,17 @@ const WebDavBackup = () => {
         withWebDavOperationLock(async () => {
           setIsBackingUp(true);
           setSyncProgress({ current: 0, total, message: "准备双向同步..." });
-          if (!(await ensureDirectory(config))) throw new Error("WebDAV 备份目录创建失败");
-
-          // 第一步：拉取远端数据并合并
-          let totalMerged = 0;
-          let totalSkipped = 0;
-          for (const [i, item] of items.entries()) {
-            setSyncProgress({ current: i, total, message: `步骤 1/2：拉取${item.label}...` });
-            if (item.key === "history") {
-              const result = await mergeRemoteHistoryFiles(config);
-              totalMerged += result.merged;
-              totalSkipped += result.skipped;
-            } else {
-              const remote = await downloadFile(config, item.file);
-              if (remote) {
-                const result = await item.merge(JSON.parse(remote));
-                totalMerged += result.merged;
-                totalSkipped += result.skipped;
-              }
-            }
-          }
-
-          // 第二步：推送合并后的最新数据
-          let totalPushed = 0;
-          for (const [i, item] of items.entries()) {
-            setSyncProgress({
-              current: items.length + i,
-              total,
-              message: `步骤 2/2：推送${item.label}...`,
-            });
-            if (item.key === "history") {
-              const counts = await uploadHistoryFiles(config);
-              totalPushed += counts.eventCount;
-            } else {
-              const data = await item.getAll();
-              const ok = await uploadFile(config, item.file, JSON.stringify(data));
-              if (!ok) throw new Error(`上传${item.label}失败`);
-              totalPushed += data.length;
-            }
-          }
-
+          const { downloaded, uploaded, skippedDownloads, skippedUploads } = await syncWebDavItems(
+            config,
+            items,
+            setSyncProgress,
+          );
           const now = Date.now();
           await setStorageValue(WEBDAV_LAST_SYNC, now);
           setLastSync(now);
-
           setSyncProgress({ current: total, total, message: "双向同步完成！" });
           toast.success(
-            `双向同步完成！合并 ${totalMerged} 条，跳过 ${totalSkipped} 条，推送 ${totalPushed} 条`,
+            `双向同步完成！下载 ${downloaded} 个文件，上传 ${uploaded} 个文件，跳过 ${skippedDownloads + skippedUploads} 次未变化的传输`,
           );
         }),
       );

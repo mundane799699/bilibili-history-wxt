@@ -79,7 +79,7 @@ export const getHistoryEventId = (item: Pick<HistoryItem, "business" | "id" | "v
 
 const createHistoryEvent = (
   item: HistoryItem,
-  _source: HistoryEventSource,
+  source: HistoryEventSource,
   observedAt = Date.now(),
 ): HistoryEvent | null => {
   const id = Number(item.id);
@@ -95,12 +95,17 @@ const createHistoryEvent = (
   }
 
   const { uploaded: _uploaded, ...snapshot } = item;
+  // 保留备份中的首次观测时间，避免恢复后仅因时间变化再次上传。
+  const importedAt = source === "webdav" && "observed_at" in item ? item.observed_at : undefined;
   const normalized = { ...snapshot, id, view_at: viewAt } as Omit<HistoryItem, "uploaded">;
   return {
     ...normalized,
     event_id: getHistoryEventId(normalized),
     content_key: getHistoryContentKey(normalized),
-    observed_at: observedAt,
+    observed_at:
+      typeof importedAt === "number" && Number.isSafeInteger(importedAt) && importedAt > 0
+        ? importedAt
+        : observedAt,
     schema_version: 1,
   };
 };
@@ -491,124 +496,149 @@ export const ensureLegacyHistoryTombstonesMigrated = async (): Promise<void> => 
   return legacyHistoryTombstoneMigration;
 };
 
-const isBlockedByTombstone = (
-  tombstones: HistoryTombstone[],
-  event: HistoryEvent,
-  legacyDeletedIds?: ReadonlySet<number>,
-): boolean => {
-  if (legacyDeletedIds?.has(event.id)) return true;
-  return eventMatchesTombstones(event, tombstones);
+/** 按删除范围建立索引，批量导入时每条记录只需三次查询。 */
+const indexTombstones = (rows: HistoryTombstone[]) => {
+  const events = new Set<string>();
+  const contents = new Map<string, number>();
+  const legacy = new Map<number, number>();
+  for (const row of rows) {
+    if (row.scope === "event" && row.event_id) events.add(row.event_id);
+    if (row.scope === "content" && row.content_key) {
+      contents.set(
+        row.content_key,
+        Math.max(contents.get(row.content_key) ?? 0, row.deleted_through_view_at),
+      );
+    }
+    if (row.scope === "legacy-id" && row.legacy_id) {
+      legacy.set(
+        row.legacy_id,
+        Math.max(legacy.get(row.legacy_id) ?? 0, row.deleted_through_view_at),
+      );
+    }
+  }
+  return (event: HistoryEvent) =>
+    events.has(event.event_id) ||
+    event.view_at <= (contents.get(event.content_key) ?? 0) ||
+    event.view_at <= (legacy.get(event.id) ?? 0);
 };
+
+/** 读取量限制在当前页大小的常数倍，同时能看到同步期间用户刚做的删除。 */
+const readPageTombstones = async (store: IDBObjectStore, events: HistoryEvent[]) => {
+  const count = await requestResult(store.count());
+  if (!count) return [];
+  // 少量墓碑一次读取比逐条查三种主键开销低，更多时按主键查询。
+  if (count <= events.length) return requestResult<HistoryTombstone[]>(store.getAll());
+  const keys = new Set<string>();
+  for (const event of events) {
+    keys.add(`event:${event.event_id}`);
+    keys.add(`content:${event.content_key}`);
+    keys.add(`legacy:${event.id}`);
+  }
+  const results = await Promise.all(
+    Array.from(keys, (key) => requestResult<HistoryTombstone | undefined>(store.get(key))),
+  );
+  return results.filter((row): row is HistoryTombstone => !!row);
+};
+
+// 只比较来自 B 站的快照字段，保留本地 uploaded 和首次观测时间。
+const snapshotFields: (keyof Omit<HistoryItem, "uploaded">)[] = [
+  "id",
+  "business",
+  "view_at",
+  "bvid",
+  "cid",
+  "title",
+  "tag_name",
+  "cover",
+  "uri",
+  "author_name",
+  "author_mid",
+  "progress",
+  "duration",
+  "is_fav",
+];
+const sameSnapshot = (a: HistoryItem, b: HistoryItem) =>
+  snapshotFields.every((key) => a[key] === b[key]);
 
 export const upsertHistorySnapshots = async (
   history: HistoryItem[],
   source: HistoryEventSource = "bilibili",
-  legacyDeletedIds?: ReadonlySet<number>,
-): Promise<{
-  newEvents: number;
-  updatedEvents: number;
-  updatedLatest: number;
-  skippedByTombstone: number;
-}> => {
-  if (history.length === 0) {
-    return { newEvents: 0, updatedEvents: 0, updatedLatest: 0, skippedByTombstone: 0 };
-  }
+  options: { recordVisits?: boolean; legacyDeletedIds?: ReadonlySet<number> } = {},
+) => {
+  const counts = {
+    newEvents: 0,
+    updatedEvents: 0,
+    newViews: 0,
+    updatedLatest: 0,
+    skippedByTombstone: 0,
+  };
+  if (!history.length) return counts;
+  const recordVisits = options.recordVisits ?? source !== "bilibili";
 
   await ensureLegacyHistoryTombstonesMigrated();
   const db = await openDB();
-  const normalizedEvents = history
+  const events = history
     .map((item) => createHistoryEvent(item, source))
-    .filter((event): event is HistoryEvent => Boolean(event));
-  const tombstones = await getAllHistoryTombstones();
-  const acceptedEvents = normalizedEvents.filter(
-    (event) => !isBlockedByTombstone(tombstones, event, legacyDeletedIds),
-  );
-  const skippedByTombstone = normalizedEvents.length - acceptedEvents.length;
-  const invalidCount = history.length - normalizedEvents.length;
-  if (invalidCount > 0) console.warn(`跳过 ${invalidCount} 条非法历史记录`);
-  if (acceptedEvents.length === 0) {
-    return {
-      newEvents: 0,
-      updatedEvents: 0,
-      updatedLatest: 0,
-      skippedByTombstone,
-    };
-  }
+    .filter((event): event is HistoryEvent => !!event);
+  if (events.length < history.length)
+    console.warn(`跳过 ${history.length - events.length} 条非法历史记录`);
 
-  const readTx = db.transaction(["history", "historyEvents"], "readonly");
-  const readLatestStore = readTx.objectStore("history");
-  const readEventStore = readTx.objectStore("historyEvents");
-  const existingEventsPromise = Promise.all(
-    acceptedEvents.map(
-      (event) =>
-        requestResult(readEventStore.get(event.event_id)) as Promise<HistoryEvent | undefined>,
-    ),
-  );
-  const existingLatestPromise = Promise.all(
-    acceptedEvents.map(
-      (event) => requestResult(readLatestStore.get(event.id)) as Promise<HistoryItem | undefined>,
-    ),
-  );
-  const [existingEvents, existingLatestItems] = await Promise.all([
-    existingEventsPromise,
-    existingLatestPromise,
-  ]);
-
-  const tx = db.transaction(["history", "historyEvents"], "readwrite");
-  const latestStore = tx.objectStore("history");
-  const eventStore = tx.objectStore("historyEvents");
+  const stores = ["history", "historyTombstones"];
+  if (recordVisits) stores.push("historyEvents");
+  const tx = db.transaction(stores, "readwrite");
   const done = transactionDone(tx);
-  let newEvents = 0;
-  let updatedEvents = 0;
-  let updatedLatest = 0;
-
   try {
-    acceptedEvents.forEach((event, index) => {
-      const existingEvent = existingEvents[index];
-      eventStore.put({
-        ...event,
-        observed_at: existingEvent?.observed_at ?? event.observed_at,
-      });
-      if (existingEvent) updatedEvents++;
-      else newEvents++;
-    });
-
-    const newestBatchEventById = new Map<number, { event: HistoryEvent; index: number }>();
-    acceptedEvents.forEach((event, index) => {
-      const current = newestBatchEventById.get(event.id);
-      if (!current || event.view_at >= current.event.view_at) {
-        newestBatchEventById.set(event.id, { event, index });
+    const tombstoneStore = tx.objectStore("historyTombstones");
+    const tombstones =
+      source === "bilibili"
+        ? await readPageTombstones(tombstoneStore, events)
+        : await requestResult<HistoryTombstone[]>(tombstoneStore.getAll());
+    const blocked = indexTombstones(tombstones);
+    const latest = new Map<number, HistoryEvent>();
+    const visits = new Map<string, HistoryEvent>();
+    for (const event of events) {
+      if (options.legacyDeletedIds?.has(event.id) || blocked(event)) {
+        counts.skippedByTombstone++;
+        continue;
       }
-    });
-    newestBatchEventById.forEach(({ event, index }) => {
-      const existingLatest = existingLatestItems[index];
-      if (!existingLatest || event.view_at >= Number(existingLatest.view_at)) {
-        const {
-          event_id: _eventId,
-          content_key: _contentKey,
-          observed_at: _observedAt,
-          schema_version: _schemaVersion,
-          ...latest
-        } = event;
-        latestStore.put({
-          ...latest,
-          uploaded:
-            existingLatest && event.view_at === Number(existingLatest.view_at)
-              ? existingLatest.uploaded === true
-              : false,
-        });
-        updatedLatest++;
-      }
-    });
+      if (recordVisits) visits.set(event.event_id, event);
+      const current = latest.get(event.id);
+      if (!current || event.view_at >= current.view_at) latest.set(event.id, event);
+    }
 
-    await done;
-    return { newEvents, updatedEvents, updatedLatest, skippedByTombstone };
+    const latestStore = tx.objectStore("history");
+    const writes = Array.from(latest.values(), async (event) => {
+      const previous = await requestResult<HistoryItem | undefined>(latestStore.get(event.id));
+      if (previous && (previous.view_at > event.view_at || sameSnapshot(previous, event))) return;
+      const sameView = previous?.business === event.business && previous.view_at === event.view_at;
+      latestStore.put(historyEventToItem(event, sameView && previous.uploaded === true));
+      if (!sameView) counts.newViews++;
+      counts.updatedLatest++;
+    });
+    if (recordVisits) {
+      const eventStore = tx.objectStore("historyEvents");
+      for (const event of visits.values()) {
+        writes.push(
+          requestResult<HistoryEvent | undefined>(eventStore.get(event.event_id)).then(
+            (previous) => {
+              if (previous && sameSnapshot(previous, event)) return;
+              eventStore.put({ ...event, observed_at: previous?.observed_at ?? event.observed_at });
+              if (previous) counts.updatedEvents++;
+              else counts.newEvents++;
+            },
+          ),
+        );
+      }
+    }
+    await Promise.all([...writes, done]);
+    return counts;
   } catch (error) {
     try {
       tx.abort();
     } catch {
-      // The transaction may already have aborted.
+      // 事务可能已自动回滚。
     }
+    await done.catch(() => {});
     void recordStorageWarning(error, "save-history-transaction");
     throw error;
   }
@@ -774,8 +804,7 @@ export const getHistory = async (
   });
 };
 
-// offset-based pagination for the history page: one cursor pass collects
-// the requested page and counts all matched records for the paginator
+// 同步成功后默认刷新第一页。无筛选时用索引计数，只读取当前页的记录。
 export const getHistoryPage = async (
   page: number = 1,
   pageSize: number = 20,
@@ -791,16 +820,29 @@ export const getHistoryPage = async (
   const store = tx.objectStore(storeName);
   const index = store.index(mode === "visit" ? "view_at_event_id" : "view_at_id");
 
-  const request = index.openCursor(null, "prev");
   const offset = (page - 1) * pageSize;
+  const unfiltered = !keyword && !dateRange?.start && (!businessType || businessType === "all");
+  const count = unfiltered ? await requestResult(index.count()) : undefined;
+  if (count !== undefined && offset >= count) return { items: [], total: count };
+  const request = index.openCursor(null, "prev");
   const items: HistoryListItem[] = [];
   let total = 0;
+  let skip = unfiltered && offset > 0;
 
   return new Promise((resolve, reject) => {
     request.onsuccess = (event) => {
       const cursor = (event.target as IDBRequest).result as IDBCursorWithValue;
 
-      if (cursor) {
+      if (!cursor) {
+        resolve({ items, total: count ?? total });
+      } else if (skip) {
+        skip = false;
+        cursor.advance(offset);
+      } else if (count !== undefined) {
+        items.push(cursor.value);
+        if (items.length >= pageSize) resolve({ items, total: count });
+        else cursor.continue();
+      } else {
         const value = cursor.value as HistoryListItem;
         if (matchCondition(value, keyword, dateRange, businessType, searchType)) {
           if (total >= offset && items.length < pageSize) {
@@ -809,8 +851,6 @@ export const getHistoryPage = async (
           total++;
         }
         cursor.continue();
-      } else {
-        resolve({ items, total });
       }
     };
 
@@ -978,11 +1018,22 @@ export const deleteHistoryContent = async (
   await done;
 };
 
+/** 旧版完成过同步才允许推断初始边界。忽略上次成功后导入或部分同步的较新记录。 */
+export const getInitialHistoryWatermark = async (lastSync: number): Promise<number> => {
+  if (!Number.isSafeInteger(lastSync) || lastSync < 1000 || lastSync > Date.now()) return 0;
+  const db = await openDB();
+  const index = db.transaction("history").objectStore("history").index("view_at");
+  const range = IDBKeyRange.bound(1, Math.floor(lastSync / 1000));
+  const cursor = await requestResult(index.openCursor(range, "prev"));
+  return cursor ? (createHistoryEvent(cursor.value, "migration")?.view_at ?? 0) : 0;
+};
+
 export const getAllHistory = async (limit?: number): Promise<HistoryItem[]> => {
   const db = await openDB();
   const tx = db.transaction("history", "readonly");
   const store = tx.objectStore("history");
   const index = store.index("view_at");
+  if (!limit) return (await requestResult<HistoryItem[]>(index.getAll())).reverse();
 
   return new Promise((resolve, reject) => {
     const request = index.openCursor(null, "prev");
@@ -1011,6 +1062,7 @@ export const getAllHistoryEvents = async (limit?: number): Promise<HistoryEvent[
   const db = await openDB();
   const tx = db.transaction("historyEvents", "readonly");
   const index = tx.objectStore("historyEvents").index("view_at_event_id");
+  if (!limit) return (await requestResult<HistoryEvent[]>(index.getAll())).reverse();
 
   return new Promise((resolve, reject) => {
     const request = index.openCursor(null, "prev");
@@ -1035,6 +1087,13 @@ export const getAllHistoryTombstones = async (): Promise<HistoryTombstone[]> => 
   return requestResult(tx.objectStore("historyTombstones").getAll()) as Promise<HistoryTombstone[]>;
 };
 
+export const getHistoryTombstoneCount = async (): Promise<number> => {
+  const db = await openDB();
+  return requestResult(
+    db.transaction("historyTombstones").objectStore("historyTombstones").count(),
+  );
+};
+
 export const getHistoryV2Backup = async (): Promise<HistoryV2Backup> => {
   await ensureLegacyHistoryTombstonesMigrated();
   const [events, tombstones] = await Promise.all([
@@ -1044,33 +1103,34 @@ export const getHistoryV2Backup = async (): Promise<HistoryV2Backup> => {
   return { schemaVersion: 2, events, tombstones, updatedAt: Date.now() };
 };
 
-const eventMatchesTombstones = (event: HistoryEvent, tombstones: HistoryTombstone[]): boolean =>
-  tombstones.some((tombstone) => {
-    if (tombstone.scope === "event") return tombstone.event_id === event.event_id;
-    if (event.view_at > Number(tombstone.deleted_through_view_at)) return false;
-    if (tombstone.scope === "content") return tombstone.content_key === event.content_key;
-    return tombstone.scope === "legacy-id" && tombstone.legacy_id === event.id;
-  });
+// WebDAV 只上传一个 v2 文件。沿用旧客户端可读的行格式，但标明哪些行只还原到
+// history。时间取自原快照，避免每次备份都因生成时间不同而重新上传。
+export const getWebDavHistoryBackup = async () => {
+  const [history, backup] = await Promise.all([getAllHistory(), getHistoryV2Backup()]);
+  const eventCount = backup.events.length;
+  const events = new Map(backup.events.map((event) => [event.event_id, event]));
+  for (const item of history) {
+    const event = events.get(getHistoryEventId(item));
+    if (event && sameSnapshot(item, event)) continue;
+    const snapshot = createHistoryEvent(item, "webdav", item.view_at * 1000);
+    if (snapshot) backup.events.push({ ...snapshot, snapshot_only: true });
+  }
+  return { backup, contentCount: history.length, eventCount };
+};
 
 const applyAllHistoryTombstones = async (): Promise<number> => {
-  const [events, tombstones, latestItems] = await Promise.all([
-    getAllHistoryEvents(),
-    getAllHistoryTombstones(),
-    getAllHistory(),
-  ]);
-  const removedEvents = events.filter((event) => eventMatchesTombstones(event, tombstones));
-  if (removedEvents.length === 0) return 0;
-  const removedEventIds = new Set(removedEvents.map((event) => event.event_id));
-  const remaining = events.filter((event) => !removedEventIds.has(event.event_id));
-  const affectedIds = new Set(removedEvents.map((event) => event.id));
-
-  const previousLatest = new Map(latestItems.map((item) => [item.id, item]));
-  const latestById = new Map<number, HistoryEvent>();
-  for (const event of remaining) {
-    if (!affectedIds.has(event.id)) continue;
-    const current = latestById.get(event.id);
-    if (!current || event.view_at > current.view_at) latestById.set(event.id, event);
+  const tombstones = await getAllHistoryTombstones();
+  if (!tombstones.length) return 0;
+  const blocked = indexTombstones(tombstones);
+  const [events, latestItems] = await Promise.all([getAllHistoryEvents(), getAllHistory()]);
+  const removedEvents = events.filter(blocked);
+  // 关闭按观看同步后，最新记录可以没有对应事件。只回退确实命中墓碑的最新记录。
+  const affected = new Set<number>();
+  for (const item of latestItems) {
+    const event = createHistoryEvent(item, "migration");
+    if (event && blocked(event)) affected.add(item.id);
   }
+  if (!removedEvents.length && !affected.size) return 0;
 
   const db = await openDB();
   const tx = db.transaction(["history", "historyEvents"], "readwrite");
@@ -1078,28 +1138,14 @@ const applyAllHistoryTombstones = async (): Promise<number> => {
   const eventStore = tx.objectStore("historyEvents");
   const done = transactionDone(tx);
   removedEvents.forEach((event) => eventStore.delete(event.event_id));
-  affectedIds.forEach((id) => {
-    const event = latestById.get(id);
-    const previous = previousLatest.get(id);
-    if (event) {
-      latestStore.put(
-        historyEventToItem(
-          event,
-          Boolean(
-            previous &&
-            previous.business === event.business &&
-            previous.view_at === event.view_at &&
-            previous.uploaded,
-          ),
-        ),
-      );
-    } else if (previous) {
-      const previousEvent = createHistoryEvent(previous, "migration");
-      if (previousEvent && eventMatchesTombstones(previousEvent, tombstones)) {
-        latestStore.delete(id);
-      }
+  // getAllHistoryEvents 按时间倒序，首个幸存的事件就是回退目标。
+  for (const event of events) {
+    if (affected.has(event.id) && !blocked(event)) {
+      latestStore.put(historyEventToItem(event));
+      affected.delete(event.id);
     }
-  });
+  }
+  affected.forEach((id) => latestStore.delete(id));
   await done;
   return removedEvents.length;
 };
@@ -1141,38 +1187,46 @@ export const mergeHistoryV2Backup = async (
       ) {
         continue;
       }
+      // 与按页同步查询的主键一致，避免导入非标准 ID 后旧记录重新出现。
+      const tombstoneId =
+        rawTombstone.scope === "event"
+          ? `event:${rawTombstone.event_id}`
+          : rawTombstone.scope === "content"
+            ? `content:${rawTombstone.content_key}`
+            : `legacy:${rawTombstone.legacy_id}`;
       const tombstone: HistoryTombstone = {
         ...rawTombstone,
+        tombstone_id: tombstoneId,
         deleted_through_view_at: cutoff,
         deleted_at: deletedAt,
         source: "import",
       };
       const existing = existingById.get(tombstone.tombstone_id);
-      if (!existing) {
-        store.put(tombstone);
-      } else {
-        store.put({
-          ...existing,
-          ...tombstone,
-          deleted_at: Math.max(existing.deleted_at, tombstone.deleted_at),
-          deleted_through_view_at: Math.max(
-            existing.deleted_through_view_at,
-            tombstone.deleted_through_view_at,
-          ),
-        } satisfies HistoryTombstone);
+      if (existing) {
+        if (existing.deleted_at >= deletedAt && existing.deleted_through_view_at >= cutoff)
+          continue;
+        tombstone.deleted_at = Math.max(existing.deleted_at, deletedAt);
+        tombstone.deleted_through_view_at = Math.max(existing.deleted_through_view_at, cutoff);
       }
+      existingById.set(tombstoneId, tombstone);
+      store.put(tombstone);
     }
     await done;
   }
 
   const removed = await applyAllHistoryTombstones();
 
-  const snapshots = backup.events.map((event) => historyEventToItem(event));
+  const snapshots: HistoryItem[] = [];
+  const contentOnly: HistoryItem[] = [];
+  for (const { snapshot_only, ...event } of backup.events) {
+    (snapshot_only ? contentOnly : snapshots).push(event);
+  }
   const result = await upsertHistorySnapshots(snapshots, "webdav");
-  return {
-    merged: result.newEvents + result.updatedEvents,
-    skipped: result.skippedByTombstone + removed,
-  };
+  const latest = await upsertHistorySnapshots(contentOnly, "webdav", {
+    recordVisits: false,
+  });
+  const merged = result.newEvents + result.updatedEvents + latest.updatedLatest;
+  return { merged, skipped: backup.events.length - merged + removed };
 };
 
 export const getUnUploadedHistory = async (): Promise<HistoryItem[]> => {
@@ -1994,11 +2048,11 @@ export const smartMergeHistory = async (
   remoteItems: HistoryItem[],
   deletedIds?: ReadonlySet<number>,
 ): Promise<{ merged: number; skipped: number }> => {
-  const result = await upsertHistorySnapshots(remoteItems, "legacy-import", deletedIds);
-  return {
-    merged: result.newEvents + result.updatedEvents,
-    skipped: result.skippedByTombstone,
-  };
+  const result = await upsertHistorySnapshots(remoteItems, "legacy-import", {
+    legacyDeletedIds: deletedIds,
+    recordVisits: false,
+  });
+  return { merged: result.updatedLatest, skipped: remoteItems.length - result.updatedLatest };
 };
 
 /**
