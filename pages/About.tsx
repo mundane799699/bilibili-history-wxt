@@ -1,6 +1,25 @@
 import React, { useEffect, useState } from "react";
 import { UPDATE_HISTORY } from "../utils/constants";
 
+interface WebsiteLink {
+  label?: string;
+  href: string;
+  text: string;
+}
+
+// Official website links for primary and China mainland access
+const WEBSITE_LINKS: WebsiteLink[] = [
+  {
+    href: "https://bilibilihistory.com",
+    text: "bilibilihistory.com",
+  },
+  {
+    label: "国内地址",
+    href: "https://bilibilihistory.mundane.ink",
+    text: "bilibilihistory.mundane.ink",
+  },
+];
+
 export const About: React.FC = () => {
   const [version, setVersion] = useState<string>("");
 
@@ -21,13 +40,25 @@ export const About: React.FC = () => {
       <div className="space-y-6">
         <section>
           <h2 className="text-xl font-semibold mb-3">官网</h2>
-          <a
-            href="https://bilibilihistory.com"
-            target="_blank"
-            className="text-brand font-semibold text-lg transition-all duration-200 hover:text-brand"
-          >
-            bilibilihistory.com
-          </a>
+          <div className="space-y-2">
+            {WEBSITE_LINKS.map((link) => (
+              <p key={link.href}>
+                {link.label && (
+                  <span className="text-ink-soft dark:text-night-muted text-base">
+                    {link.label}：
+                  </span>
+                )}
+                <a
+                  href={link.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-brand font-semibold text-lg transition-all duration-200 hover:text-brand-strong"
+                >
+                  {link.text}
+                </a>
+              </p>
+            ))}
+          </div>
         </section>
 
         <section>
