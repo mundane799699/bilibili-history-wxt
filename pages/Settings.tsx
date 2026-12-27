@@ -588,16 +588,24 @@ const Settings = () => {
                 选择需要隐藏并禁用的菜单项
               </p>
               <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-                {["收藏夹", "合集", "AI探索", "听歌", "云同步", "数据备份", "关于", "反馈"].map(
-                  (title) => (
-                    <Checkbox
-                      key={title}
-                      label={`隐藏${title}`}
-                      checked={hiddenMenus.includes(title)}
-                      onChange={(checked) => toggleHiddenMenu(title, checked)}
-                    />
-                  ),
-                )}
+                {[
+                  "概览",
+                  "收藏夹",
+                  "合集",
+                  "AI探索",
+                  "听歌",
+                  "云同步",
+                  "数据备份",
+                  "关于",
+                  "反馈",
+                ].map((title) => (
+                  <Checkbox
+                    key={title}
+                    label={`隐藏${title}`}
+                    checked={hiddenMenus.includes(title)}
+                    onChange={(checked) => toggleHiddenMenu(title, checked)}
+                  />
+                ))}
               </div>
             </div>
           </div>

@@ -5,6 +5,7 @@ import {
   Star,
   HistoryIcon,
   InfoIcon,
+  LayoutGrid,
   MessageCircleIcon,
   MusicIcon,
   SettingsIcon,
@@ -37,6 +38,12 @@ const ANONYMOUS_PROMO_KEY = "__anonymous__";
 const iconClass = "h-4 w-4";
 
 const menuList = [
+  {
+    title: "概览",
+    group: "浏览数据",
+    icon: <LayoutGrid className={iconClass} />,
+    to: "/overview",
+  },
   {
     title: "历史记录",
     group: "浏览数据",

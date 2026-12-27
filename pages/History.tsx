@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { useSearchParams } from "react-router-dom";
 import { HistoryItem } from "../components/HistoryItem";
 import { HistorySyncModal } from "../components/HistorySyncModal";
 import { HistoryViewSettingsModal } from "../components/HistoryViewSettingsModal";
@@ -32,6 +33,11 @@ import { DateRangePicker } from "../components/DateRangePicker";
 import { getStorageValue, setStorageValue } from "../utils/storage";
 
 const DEFAULT_PAGE_SIZE = 100;
+const VALID_SEARCH_TYPES = new Set(["all", "title", "up", "bvid", "avid"]);
+const VALID_BUSINESS_TYPES = new Set(["all", "archive", "live", "pgc", "article", "cheese"]);
+
+const parseDateQueryParam = (value: string | null): string =>
+  value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : "";
 
 const getHistoryItemKey = (item: HistoryListItem) =>
   "event_id" in item ? item.event_id : `${item.business}:${item.id}`;
@@ -54,17 +60,34 @@ const HistoryCardSkeleton = () => (
 );
 
 export const History: React.FC = () => {
+  const [searchParams] = useSearchParams();
+  const initialKeyword = searchParams.get("q") ?? "";
+  const rawSearchType = searchParams.get("searchType");
+  const initialSearchType = (
+    rawSearchType && VALID_SEARCH_TYPES.has(rawSearchType) ? rawSearchType : "all"
+  ) as "all" | "title" | "up" | "bvid" | "avid";
+  const rawBusinessType = searchParams.get("type");
+  const initialBusinessType =
+    rawBusinessType && VALID_BUSINESS_TYPES.has(rawBusinessType) ? rawBusinessType : "all";
+  const initialStartDate = parseDateQueryParam(searchParams.get("start"));
+  const initialEndDate = parseDateQueryParam(searchParams.get("end"));
+  const hasInitialQueryFilter = Boolean(
+    initialKeyword || initialBusinessType !== "all" || initialStartDate || initialEndDate,
+  );
+
   const [history, setHistory] = useState<HistoryListItem[]>([]);
-  const [keyword, setKeyword] = useState("");
+  const [keyword, setKeyword] = useState(initialKeyword);
   const [debouncedKeyword] = useDebounce(keyword, 500);
 
   // Date Range State
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
+  const [startDate, setStartDate] = useState(initialStartDate);
+  const [endDate, setEndDate] = useState(initialEndDate);
 
-  const [searchType, setSearchType] = useState<"all" | "title" | "up" | "bvid" | "avid">("all");
+  const [searchType, setSearchType] = useState<"all" | "title" | "up" | "bvid" | "avid">(
+    initialSearchType,
+  );
   const [isSearchKindDropdownOpen, setIsSearchKindDropdownOpen] = useState(false);
-  const [selectedType, setSelectedType] = useState("all");
+  const [selectedType, setSelectedType] = useState(initialBusinessType);
   const [isTypeDropdownOpen, setIsTypeDropdownOpen] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
@@ -123,7 +146,9 @@ export const History: React.FC = () => {
       }
     };
     browser.storage.onChanged.addListener(onChange);
-    getStorageValue(HISTORY_TOOLBAR_EXPANDED, true).then(setIsToolbarExpanded);
+    if (!hasInitialQueryFilter) {
+      getStorageValue(HISTORY_TOOLBAR_EXPANDED, true).then(setIsToolbarExpanded);
+    }
     return () => browser.storage.onChanged.removeListener(onChange);
   }, []);
 

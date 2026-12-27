@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HashRouter, Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { History } from "../../pages/History";
+import Overview from "../../pages/Overview";
 import { About } from "../../pages/About";
 import { Sidebar } from "../../components/Sidebar";
 import Settings from "../../pages/Settings";
@@ -253,6 +254,7 @@ const App = () => {
         <div>
           <Routes>
             <Route path="/" element={<History />} />
+            <Route path="/overview" element={<Overview />} />
             <Route path="/about" element={<About />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/feedback" element={<Feedback />} />

@@ -793,6 +793,42 @@ export const getTotalHistoryCount = async (
   });
 };
 
+export interface OverviewAssetCounts {
+  historyEvents: number;
+  favResources: number;
+  likedMusic: number;
+  subscribedCollections: number;
+}
+
+/** Read counts of secondary local stores in a single readonly IndexedDB transaction. */
+export const getOverviewAssetCounts = async (): Promise<OverviewAssetCounts> => {
+  const db = await openDB();
+  const storeNames = [
+    "historyEvents",
+    "favResources",
+    "likedMusic",
+    "subscribedCollections",
+  ] as const;
+  const available = storeNames.filter((name) => db.objectStoreNames.contains(name));
+  if (available.length === 0) {
+    return { historyEvents: 0, favResources: 0, likedMusic: 0, subscribedCollections: 0 };
+  }
+
+  const tx = db.transaction(available, "readonly");
+  const counts: OverviewAssetCounts = {
+    historyEvents: 0,
+    favResources: 0,
+    likedMusic: 0,
+    subscribedCollections: 0,
+  };
+  await Promise.all(
+    available.map(async (name) => {
+      counts[name] = await requestResult(tx.objectStore(name).count());
+    }),
+  );
+  return counts;
+};
+
 export const getHistory = async (
   cursor: HistoryCursor | null = null,
   pageSize: number = 20,
