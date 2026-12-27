@@ -170,12 +170,17 @@ export const buildHistoryBackupJson = async (
   };
 };
 
-export const validateLocalBackupDirectory = async (
+/** 仅在用户点击选择目录、重新授权或手动备份等操作时调用。 */
+export const requestAndValidateLocalBackupDirectory = async (
   directoryHandle: FileSystemDirectoryHandle,
 ): Promise<void> => {
-  const permission = await directoryHandle.queryPermission({ mode: "readwrite" });
+  const options = { mode: "readwrite" } as const;
+  let permission = await directoryHandle.queryPermission(options);
   if (permission !== "granted") {
-    throw new Error("没有获得目录读写权限");
+    permission = await directoryHandle.requestPermission(options);
+  }
+  if (permission !== "granted") {
+    throw new DOMException("未获得备份目录读写权限，请重新授权或更换目录", "NotAllowedError");
   }
 
   const testFileName = `bilibili-history-backup-access-test-${Date.now()}.tmp`;
@@ -203,6 +208,8 @@ export const validateLocalBackupDirectory = async (
 export const isLocalHistoryBackupDue = async (): Promise<boolean> => {
   const enabled = await getStorageValue(LOCAL_HISTORY_BACKUP_ENABLED, false);
   if (!enabled) return false;
+  // 保留原定时设置，等用户在扩展页面恢复授权后再检查到期时间。
+  if (await getStorageValue(LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION, false)) return false;
 
   const lastSuccessAt = await getStorageValue<number>(LOCAL_HISTORY_BACKUP_LAST_SUCCESS_AT, 0);
   const intervalHours = await getStorageValue<number>(
@@ -290,6 +297,10 @@ export const runLocalHistoryBackup = async (
       throw error;
     }
   } catch (error) {
+    // 查询通过后，权限仍可能在创建文件或写入时被撤销。
+    if (error instanceof DOMException && error.name === "NotAllowedError") {
+      return updateFailureState("PERMISSION_REQUIRED", "备份目录需要重新授权", true);
+    }
     return updateFailureState("WRITE_FAILED", `写入备份文件失败：${toErrorMessage(error)}`);
   }
 

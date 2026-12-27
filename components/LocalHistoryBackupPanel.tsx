@@ -27,7 +27,7 @@ import {
 } from "../utils/localBackupHandle";
 import {
   isLocalDirectoryBackupSupported,
-  validateLocalBackupDirectory,
+  requestAndValidateLocalBackupDirectory,
 } from "../utils/localHistoryBackup";
 import { getStorageValue, setStorageValue, setStorageValues } from "../utils/storage";
 import { LocalHistoryBackupResult } from "../utils/types";
@@ -60,7 +60,9 @@ export const LocalHistoryBackupPanel = () => {
   const [cleanupWarning, setCleanupWarning] = useState("");
   const [needsPermission, setNeedsPermission] = useState(false);
   const [isSelectingDirectory, setIsSelectingDirectory] = useState(false);
+  const [isAuthorizing, setIsAuthorizing] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
+  const busy = isSelectingDirectory || isAuthorizing || isRunning;
 
   const loadSettings = async () => {
     const [
@@ -75,6 +77,7 @@ export const LocalHistoryBackupPanel = () => {
       storedRecordCount,
       storedError,
       storedCleanupWarning,
+      storedNeedsPermission,
     ] = await Promise.all([
       getStorageValue(LOCAL_HISTORY_BACKUP_ENABLED, false),
       getStorageValue<BackupItems>(LOCAL_HISTORY_BACKUP_ITEMS, DEFAULT_LOCAL_HISTORY_BACKUP_ITEMS),
@@ -93,6 +96,7 @@ export const LocalHistoryBackupPanel = () => {
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_RECORD_COUNT, 0),
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_ERROR, ""),
       getStorageValue(LOCAL_HISTORY_BACKUP_LAST_CLEANUP_WARNING, ""),
+      getStorageValue(LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION, false),
     ]);
 
     setEnabled(Boolean(storedEnabled));
@@ -114,8 +118,11 @@ export const LocalHistoryBackupPanel = () => {
         setNeedsPermission(false);
         return;
       }
-      const permission = await handle.queryPermission({ mode: "readwrite" });
-      setNeedsPermission(permission !== "granted");
+      // 后台暂停后仍需通过写入验证才能恢复，即使浏览器已重新授予读写权限。
+      setNeedsPermission(
+        storedNeedsPermission ||
+          (await handle.queryPermission({ mode: "readwrite" })) !== "granted",
+      );
     } catch (error) {
       setDirectoryConfigured(false);
       setLastError(error instanceof Error ? error.message : "读取备份目录失败");
@@ -141,23 +148,58 @@ export const LocalHistoryBackupPanel = () => {
     return () => browser.storage.onChanged.removeListener(handleStorageChange);
   }, []);
 
-  const ensurePermission = async (): Promise<FileSystemDirectoryHandle> => {
+  const ensurePermission = async () => {
     const handle = await getLocalBackupDirectoryHandle();
     if (!handle) throw new Error("请先选择备份目录");
 
-    let permission = await handle.queryPermission({ mode: "readwrite" });
-    if (permission !== "granted")
-      permission = await handle.requestPermission({ mode: "readwrite" });
-    if (permission !== "granted") throw new Error("没有获得备份目录读写权限");
-
-    await validateLocalBackupDirectory(handle);
+    try {
+      await requestAndValidateLocalBackupDirectory(handle);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "NotAllowedError") {
+        await setStorageValues({
+          [LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION]: true,
+          [LOCAL_HISTORY_BACKUP_LAST_ERROR]: "备份目录需要重新授权",
+        });
+      }
+      throw error;
+    }
     await setStorageValues({
       [LOCAL_HISTORY_BACKUP_NEEDS_PERMISSION]: false,
       [LOCAL_HISTORY_BACKUP_LAST_ERROR]: "",
     });
     setNeedsPermission(false);
     setLastError("");
-    return handle;
+  };
+
+  const reauthorize = async () => {
+    if (busy) return;
+    setIsAuthorizing(true);
+    try {
+      await ensurePermission();
+      toast.success("已恢复备份目录的读写权限");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "重新授权失败，请重试或更换目录");
+      setIsAuthorizing(false);
+      await loadSettings();
+      return;
+    }
+
+    setIsAuthorizing(false);
+    if (!enabled) return;
+    setIsRunning(true);
+    try {
+      const result = (await browser.runtime.sendMessage({
+        action: "runDueLocalHistoryBackup",
+      })) as LocalHistoryBackupResult | null;
+      if (!result) return;
+      if (!result.success) throw new Error(result.error || "请稍后重试");
+      toast.success(result.cleanupWarning || "已补做本次到期的本地备份");
+    } catch (error) {
+      toast.error(`补备份失败：${error instanceof Error ? error.message : "请稍后重试"}`);
+    } finally {
+      setIsRunning(false);
+      await loadSettings();
+    }
   };
 
   const runNow = async (allowEmpty = false): Promise<void> => {
@@ -207,7 +249,7 @@ export const LocalHistoryBackupPanel = () => {
         id: "bilibili-history-backup",
         mode: "readwrite",
       });
-      await validateLocalBackupDirectory(handle);
+      await requestAndValidateLocalBackupDirectory(handle);
       await saveLocalBackupDirectoryHandle(handle);
       await setStorageValues({
         [LOCAL_HISTORY_BACKUP_DIRECTORY_NAME]: handle.name,
@@ -309,7 +351,7 @@ export const LocalHistoryBackupPanel = () => {
                 <button
                   type="button"
                   onClick={() => void selectDirectory()}
-                  disabled={isSelectingDirectory || isRunning}
+                  disabled={busy}
                   className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-brand-strong px-3 text-xs font-medium text-white transition-colors hover:bg-brand-strong dark:bg-brand dark:hover:bg-brand-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:focus-visible:ring-offset-neutral-800"
                 >
                   {isSelectingDirectory && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
@@ -322,11 +364,11 @@ export const LocalHistoryBackupPanel = () => {
                 {directoryConfigured && needsPermission && (
                   <button
                     type="button"
-                    onClick={() => void ensurePermission().then(() => loadSettings())}
-                    disabled={isRunning}
+                    onClick={() => void reauthorize()}
+                    disabled={busy}
                     className="min-h-9 rounded-lg border border-amber-300 px-3 text-xs font-medium text-amber-800 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:border-amber-500/30 dark:text-amber-300 dark:hover:bg-amber-500/10 dark:focus-visible:ring-offset-neutral-800"
                   >
-                    重新授权
+                    {isAuthorizing ? "正在授权..." : "重新授权"}
                   </button>
                 )}
                 {directoryConfigured && (
@@ -334,7 +376,7 @@ export const LocalHistoryBackupPanel = () => {
                     <button
                       type="button"
                       onClick={() => void runNow()}
-                      disabled={isRunning || isSelectingDirectory}
+                      disabled={busy}
                       className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-line bg-white px-3 text-xs font-medium text-ink-soft transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:border-night-line dark:bg-night-card dark:text-night-text dark:hover:bg-night-line/60 dark:focus-visible:ring-offset-neutral-800"
                     >
                       {isRunning ? (
@@ -347,7 +389,7 @@ export const LocalHistoryBackupPanel = () => {
                     <button
                       type="button"
                       onClick={() => void removeDirectory()}
-                      disabled={isRunning || isSelectingDirectory}
+                      disabled={busy}
                       className="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-ink-soft transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:cursor-not-allowed disabled:opacity-50 dark:text-night-muted dark:hover:bg-night-line/60"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -356,6 +398,10 @@ export const LocalHistoryBackupPanel = () => {
                   </>
                 )}
               </div>
+              <p className="mt-3 text-xs leading-5 text-ink-muted dark:text-night-muted">
+                如果 Chrome 提供“每次访问时都允许”，选择该项可减少重复授权。
+                只允许本次访问时，关闭扩展页面后可能需要重新授权。
+              </p>
             </div>
 
             <div className="flex items-center justify-between gap-4">
@@ -363,6 +409,11 @@ export const LocalHistoryBackupPanel = () => {
                 <p className="text-sm font-medium text-ink dark:text-night-text">
                   启用本地自动备份
                 </p>
+                {enabled && needsPermission && (
+                  <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
+                    自动备份已暂停。重新授权后，已到期的备份会立即补做一次。
+                  </p>
+                )}
               </div>
               <label
                 className={directoryConfigured ? "cursor-pointer" : "cursor-not-allowed"}
@@ -372,14 +423,14 @@ export const LocalHistoryBackupPanel = () => {
                   type="checkbox"
                   className="peer sr-only"
                   checked={enabled}
-                  disabled={!directoryConfigured || isRunning || isSelectingDirectory}
+                  disabled={!directoryConfigured || busy}
                   onChange={(event) => void toggleEnabled(event.target.checked)}
                 />
                 <span className="relative block h-6 w-11 rounded-full bg-ink-faint/40 ring-offset-2 after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:shadow-sm after:transition-transform peer-checked:bg-brand peer-checked:after:translate-x-5 peer-focus-visible:ring-2 peer-focus-visible:ring-brand peer-disabled:opacity-50 dark:bg-night-line dark:ring-offset-neutral-900" />
               </label>
             </div>
 
-            <fieldset disabled={isRunning}>
+            <fieldset disabled={busy}>
               <legend className="mb-2 flex w-full items-center justify-between gap-3 text-sm font-medium text-ink-soft dark:text-night-muted">
                 <span>备份内容</span>
                 <button

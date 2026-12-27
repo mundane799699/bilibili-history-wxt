@@ -11,14 +11,19 @@ const runLocalHistoryBackupOnce = singleFlight((allowEmpty: boolean) =>
   runLocalHistoryBackup(allowEmpty),
 );
 
-export async function runScheduledLocalBackup(): Promise<void> {
-  if (!(await isLocalHistoryBackupDue())) return;
+/** 定时检查和重新授权后的补备份共用到期判断，未启用或未到期时不写文件。 */
+async function runDueLocalHistoryBackup(): Promise<LocalHistoryBackupResult | null> {
+  if (!(await isLocalHistoryBackupDue())) return null;
+  return runLocalHistoryBackupOnce(false);
+}
 
-  const result = await runLocalHistoryBackupOnce(false);
-  if (!result.success) console.warn("本地自动备份未完成:", result.error);
+export async function runScheduledLocalBackup(): Promise<void> {
+  const result = await runDueLocalHistoryBackup();
+  if (result && !result.success) console.warn("本地自动备份未完成:", result.error);
 }
 
 export const localBackupMessageHandlers: MessageHandlerMap = {
+  runDueLocalHistoryBackup,
   runLocalHistoryBackup: (message: LocalHistoryBackupRequest) =>
     runLocalHistoryBackupOnce(Boolean(message.allowEmpty)).catch(
       (error): LocalHistoryBackupResult => ({
